@@ -1,0 +1,1157 @@
+package com.furwolf.openvowifi.ike
+
+import com.furwolf.openvowifi.sim.AkaAuthResult
+import com.furwolf.openvowifi.sim.OmapiUsimClient
+import com.furwolf.openvowifi.sim.SimProfileInfo
+import com.furwolf.openvowifi.util.HexUtils
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.SocketTimeoutException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+
+/**
+ * 纯 Kotlin 实现的 ePDG IKEv2 客户端 (RFC 7296 + RFC 7383 分片重组 + 3GPP TS 24.302)
+ * 对接 OmapiUsimClient 完成真实 USIM EAP-AKA / EAP-AKA' 鉴权并获取 IMS 内网 IP 与 P-CSCF 地址。
+ */
+class IkeV2EpdgClient {
+
+    companion object {
+        // Exchange Types
+        private const val EXCH_IKE_SA_INIT = 34
+        private const val EXCH_IKE_AUTH = 35
+        private const val EXCH_INFORMATIONAL = 37
+
+        // Flags
+        private const val FLAG_INITIATOR = 0x08
+
+        // Payload Types
+        private const val PL_NONE = 0
+        private const val PL_SA = 33
+        private const val PL_KE = 34
+        private const val PL_IDI = 35
+        private const val PL_IDR = 36
+        private const val PL_CERT = 37
+        private const val PL_AUTH = 39
+        private const val PL_NONCE = 40
+        private const val PL_NOTIFY = 41
+        private const val PL_DELETE = 42
+        private const val PL_TSI = 44
+        private const val PL_TSR = 45
+        private const val PL_SK = 46
+        private const val PL_CP = 47
+        private const val PL_EAP = 48
+        private const val PL_SKF = 53 // RFC 7383 IKEv2 Fragmentation
+
+        // Notify Types
+        private const val N_NO_PROPOSAL_CHOSEN = 14
+        private const val N_INVALID_KE_PAYLOAD = 17
+        private const val N_AUTHENTICATION_FAILED = 24
+        private const val N_INTERNAL_ADDRESS_FAILURE = 36
+        private const val N_FAILED_CP_REQUIRED = 37
+        private const val N_TS_UNACCEPTABLE = 38
+        private const val N_INITIAL_CONTACT = 16384
+        private const val N_NAT_DETECTION_SOURCE_IP = 16388
+        private const val N_NAT_DETECTION_DESTINATION_IP = 16389
+        private const val N_COOKIE = 16390
+        private const val N_MOBIKE_SUPPORTED = 16396
+        private const val N_IKEV2_FRAGMENTATION_SUPPORTED = 16430
+        private const val N_SIGNATURE_HASH_ALGORITHMS = 16431
+
+        // Configuration Payload Attribute Types (RFC 7296 / RFC 7651 / 3GPP TS 24.302)
+        private const val CFG_INTERNAL_IP4_ADDRESS = 1
+        private const val CFG_INTERNAL_IP4_NETMASK = 2
+        private const val CFG_INTERNAL_IP4_DNS = 3
+        private const val CFG_INTERNAL_IP6_ADDRESS = 8
+        private const val CFG_INTERNAL_IP6_DNS = 10
+        private const val CFG_P_CSCF_IP4_ADDRESS = 20
+        private const val CFG_P_CSCF_IP6_ADDRESS = 21
+    }
+
+    data class LiveEpdgTunnel(
+        val socket: DatagramSocket,
+        val remoteAddr: InetAddress,
+        val remotePort: Int,
+        val useNonEspMarkerForIke: Boolean,
+        val spiI: ByteArray,
+        val spiR: ByteArray,
+        val ikeKeys: IkeCrypto.IkeSaKeys,
+        val childKeys: IkeCrypto.ChildSaKeys,
+        val nextIkeMsgId: Int,
+        val internalIpv4: List<String>,
+        val internalIpv6: List<String>,
+        val pcscfIpv4: List<String>,
+        val pcscfIpv6: List<String>
+    )
+
+    data class EpdgResult(
+        val success: Boolean,
+        val internalIpv4: List<String> = emptyList(),
+        val internalIpv6: List<String> = emptyList(),
+        val pcscfIpv4: List<String> = emptyList(),
+        val pcscfIpv6: List<String> = emptyList(),
+        val dnsServers: List<String> = emptyList(),
+        val extraAttrs: List<String> = emptyList(),
+        val negotiatedIkeSuite: String = "",
+        val negotiatedChildSuite: String = "",
+        val childSpiI: String = "",
+        val childSpiR: String = "",
+        val liveTunnel: LiveEpdgTunnel? = null,
+        val failureReason: String = ""
+    )
+
+    private data class Payload(val type: Int, val body: ByteArray)
+
+    fun connectAndAcquireImsConfig(
+        usimClient: OmapiUsimClient,
+        profile: SimProfileInfo,
+        epdgHostOverride: String = "",
+        apn: String = "ims",
+        naiOverride: String = "",
+        keepAlive: Boolean = false,
+        log: (String) -> Unit
+    ): EpdgResult {
+        val epdgHost = epdgHostOverride.trim().ifEmpty { profile.defaultEpdgFqdn }
+        val apnClean = apn.trim().ifEmpty { "ims" }
+        var identity = naiOverride.trim().ifEmpty { profile.defaultEapAkaNai }
+
+        val maskedIdentity = maskNaiForLog(identity)
+        log("目标 ePDG 域名/IP : $epdgHost")
+        log("目标 APN (IDr)    : $apnClean")
+        log("初始 NAI (IDi)    : $maskedIdentity")
+
+        // 1. DNS 解析
+        val remoteAddr: InetAddress = try {
+            val all = InetAddress.getAllByName(epdgHost)
+            log("DNS 解析成功 (${all.size} 条): ${all.joinToString { it.hostAddress ?: "?" }}")
+            // 优先选 IPv4，若仅返回 IPv6 则用 IPv6
+            all.firstOrNull { it is Inet4Address } ?: all[0]
+        } catch (e: Throwable) {
+            val msg = "DNS 解析失败 ($epdgHost): ${e.javaClass.simpleName}: ${e.message}"
+            log("❌ $msg")
+            return EpdgResult(false, failureReason = msg)
+        }
+        log("选用 ePDG 地址    : ${remoteAddr.hostAddress}")
+
+        val socket = DatagramSocket()
+        socket.soTimeout = 7000
+        var keepSocketOpen = false
+        try {
+            // 先 connect 以便系统选出出口本地 IP（随后发送/接收都显式指定端口）
+            val localAddr = resolveLocalAddressFor(remoteAddr)
+            val localPort = socket.localPort
+            log("本地出口地址      : ${localAddr.hostAddress}:$localPort")
+
+            val spiI = ByteArray(8).also { IkeCrypto.random.nextBytes(it) }
+            var spiR = ByteArray(8)
+            val ni = ByteArray(32).also { IkeCrypto.random.nextBytes(it) }
+            var currentDhGroup = IkeCrypto.DH_GROUP_14
+            var cookie: ByteArray? = null
+
+            // =================================================================
+            // 2. IKE_SA_INIT (支持 COOKIE 重试与 INVALID_KE_PAYLOAD 自动切换 DH)
+            // =================================================================
+            var dhPair: IkeCrypto.DhKeyPair
+            var realMessage1: ByteArray
+            var initRespPayloads: List<Payload>
+            var usePort4500 = true
+
+            var initAttempt = 0
+            while (true) {
+                initAttempt++
+                if (initAttempt > 4) {
+                    return EpdgResult(false, failureReason = "IKE_SA_INIT 重试次数超限")
+                }
+
+                dhPair = IkeCrypto.generateDhKeyPair(currentDhGroup)
+                val initPayloads = mutableListOf<Payload>()
+                if (cookie != null) {
+                    initPayloads.add(Payload(PL_NOTIFY, buildNotifyBody(0, ByteArray(0), N_COOKIE, cookie)))
+                }
+                initPayloads.add(Payload(PL_SA, buildIkeSaProposals()))
+                initPayloads.add(Payload(PL_KE, buildKeBody(currentDhGroup, dhPair.publicKeyBytes)))
+                initPayloads.add(Payload(PL_NONCE, ni))
+                initPayloads.add(
+                    Payload(
+                        PL_NOTIFY,
+                        buildNotifyBody(
+                            0, ByteArray(0), N_NAT_DETECTION_SOURCE_IP,
+                            computeNatHash(spiI, ByteArray(8), localAddr, localPort)
+                        )
+                    )
+                )
+                initPayloads.add(
+                    Payload(
+                        PL_NOTIFY,
+                        buildNotifyBody(
+                            0, ByteArray(0), N_NAT_DETECTION_DESTINATION_IP,
+                            computeNatHash(spiI, ByteArray(8), remoteAddr, 500)
+                        )
+                    )
+                )
+                initPayloads.add(
+                    Payload(PL_NOTIFY, buildNotifyBody(0, ByteArray(0), N_IKEV2_FRAGMENTATION_SUPPORTED, ByteArray(0)))
+                )
+                initPayloads.add(
+                    Payload(
+                        PL_NOTIFY,
+                        buildNotifyBody(
+                            0, ByteArray(0), N_SIGNATURE_HASH_ALGORITHMS,
+                            byteArrayOf(0x00, 0x02, 0x00, 0x03, 0x00, 0x04) // SHA-256, SHA-384, SHA-512
+                        )
+                    )
+                )
+
+                realMessage1 = encodeUnencryptedIkeMessage(
+                    spiI = spiI,
+                    spiR = ByteArray(8),
+                    exchangeType = EXCH_IKE_SA_INIT,
+                    flags = FLAG_INITIATOR,
+                    messageId = 0,
+                    payloads = initPayloads
+                )
+
+                log("\n>>> [Step 1] 发送 IKE_SA_INIT -> ${remoteAddr.hostAddress}:500 (DH=$currentDhGroup, ${realMessage1.size}B)")
+                val respRaw = sendAndReceive(socket, remoteAddr, 500, false, realMessage1, log)
+                    ?: return EpdgResult(false, failureReason = "IKE_SA_INIT 超时无响应（请检查运营商是否屏蔽当前IP/网络是否放行UDP 500）")
+
+                if (respRaw.size < 28) {
+                    return EpdgResult(false, failureReason = "IKE_SA_INIT 响应长度异常: ${respRaw.size}")
+                }
+
+                spiR = respRaw.copyOfRange(8, 16)
+                val firstPl = respRaw[16].toInt() and 0xFF
+                initRespPayloads = parsePayloads(firstPl, respRaw, 28, respRaw.size)
+                log("<<< 收到 IKE_SA_INIT 响应 (${respRaw.size}B), SPIr=${HexUtils.bytesToHex(spiR)}, 载荷=${initRespPayloads.map { payloadName(it.type) }}")
+
+                val notifies = initRespPayloads.filter { it.type == PL_NOTIFY }.map { parseNotify(it.body) }
+                for (n in notifies) {
+                    log("    Notify: ${notifyName(n.type)} (${n.type}), data=${HexUtils.bytesToHex(n.data)}")
+                }
+
+                val cookieNotify = notifies.firstOrNull { it.type == N_COOKIE }
+                if (cookieNotify != null) {
+                    log("↻ 服务端要求 COOKIE，自动携带 COOKIE 重发 IKE_SA_INIT...")
+                    cookie = cookieNotify.data
+                    continue
+                }
+
+                val invalidKe = notifies.firstOrNull { it.type == N_INVALID_KE_PAYLOAD && it.data.size >= 2 }
+                if (invalidKe != null) {
+                    val reqGroup = ((invalidKe.data[0].toInt() and 0xFF) shl 8) or (invalidKe.data[1].toInt() and 0xFF)
+                    log("↻ 服务端要求切换 DH Group -> $reqGroup，自动重试 IKE_SA_INIT...")
+                    currentDhGroup = reqGroup
+                    continue
+                }
+
+                val fatalNotify = notifies.firstOrNull { it.type in 1..16383 }
+                if (fatalNotify != null && initRespPayloads.none { it.type == PL_SA }) {
+                    val reason = "IKE_SA_INIT 被拒绝: ${notifyName(fatalNotify.type)} (${fatalNotify.type})"
+                    log("❌ $reason")
+                    return EpdgResult(false, failureReason = reason)
+                }
+
+                // 判断是否检测到 NAT（如果本地是公网且两个 NAT hash 均匹配，可留 500；否则统一浮动到 4500）
+                val expectedSrcHash = computeNatHash(spiI, spiR, localAddr, localPort)
+                val expectedDstHash = computeNatHash(spiI, spiR, remoteAddr, 500)
+                val srcMatches = notifies.any { it.type == N_NAT_DETECTION_SOURCE_IP && it.data.contentEquals(expectedSrcHash) }
+                val dstMatches = notifies.any { it.type == N_NAT_DETECTION_DESTINATION_IP && it.data.contentEquals(expectedDstHash) }
+                val hasNatNotify = notifies.any { it.type == N_NAT_DETECTION_SOURCE_IP || it.type == N_NAT_DETECTION_DESTINATION_IP }
+                usePort4500 = hasNatNotify && !(srcMatches && dstMatches)
+                log("    NAT 检测结果: srcMatch=$srcMatches, dstMatch=$dstMatches -> 后续使用 UDP ${if (usePort4500) 4500 else 500}")
+                break
+            }
+
+            // 解析 SAr1, KEr, Nr 并派生密钥
+            val sar1 = initRespPayloads.firstOrNull { it.type == PL_SA }
+                ?: return EpdgResult(false, failureReason = "IKE_SA_INIT 响应缺少 SA 载荷")
+            val ker = initRespPayloads.firstOrNull { it.type == PL_KE }
+                ?: return EpdgResult(false, failureReason = "IKE_SA_INIT 响应缺少 KE 载荷")
+            val nr = initRespPayloads.firstOrNull { it.type == PL_NONCE }?.body
+                ?: return EpdgResult(false, failureReason = "IKE_SA_INIT 响应缺少 Nonce 载荷")
+
+            val suite = parseChosenIkeProposal(sar1.body)
+            log("✅ 协商 IKE 算法套件: $suite")
+
+            val peerKePub = ker.body.copyOfRange(4, ker.body.size)
+            val sharedSecret = dhPair.computeSharedSecret(peerKePub)
+            val ikeKeys = IkeCrypto.deriveIkeSaKeys(suite, ni, nr, sharedSecret, spiI, spiR)
+            log("✅ IKE SA 密钥派生完成 (SK_ei=${ikeKeys.skEi.size}B, SK_ai=${ikeKeys.skAi.size}B)")
+
+            // =================================================================
+            // 3. IKE_AUTH #1 (发起 EAP-AKA，附带 IDi/IDr/CP/SAi2/TSi/TSr)
+            // =================================================================
+            val targetPort = if (usePort4500) 4500 else 500
+            val childSpiI = ByteArray(4).also { IkeCrypto.random.nextBytes(it) }
+            val idiBody = buildIdBody(3, identity.toByteArray(Charsets.US_ASCII)) // ID_RFC822_ADDR
+            val idrBody = buildIdBody(2, apnClean.toByteArray(Charsets.US_ASCII)) // ID_FQDN
+
+            val auth1Inner = listOf(
+                Payload(PL_IDI, idiBody),
+                Payload(PL_IDR, idrBody),
+                Payload(PL_CP, buildCpRequestBody()),
+                Payload(PL_SA, buildChildSaProposals(childSpiI)),
+                Payload(PL_TSI, buildAllTrafficSelectors()),
+                Payload(PL_TSR, buildAllTrafficSelectors()),
+                Payload(PL_NOTIFY, buildNotifyBody(0, ByteArray(0), N_INITIAL_CONTACT, ByteArray(0))),
+                Payload(PL_NOTIFY, buildNotifyBody(0, ByteArray(0), N_MOBIKE_SUPPORTED, ByteArray(0)))
+            )
+
+            var msgId = 1
+            log("\n>>> [Step 2] 发送 IKE_AUTH #$msgId (启动 EAP 认证 + 请求 IMS IP / P-CSCF) -> :$targetPort")
+            var respPayloads = sendEncryptedAndReceive(
+                socket, remoteAddr, targetPort, usePort4500,
+                ikeKeys, spiI, spiR, EXCH_IKE_AUTH, msgId, auth1Inner, log
+            ) ?: return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "IKE_AUTH #1 超时无响应")
+
+            // =================================================================
+            // 4. EAP-AKA / EAP-AKA' 交互循环 -> 最终 AUTH -> 解析 CP(CFG_REPLY)
+            // =================================================================
+            var msk: ByteArray? = null
+            var sentFinalAuth = false
+            var loopCount = 0
+
+            while (loopCount < 8) {
+                loopCount++
+                log("<<< 收到 IKE_AUTH #$msgId 响应载荷: ${respPayloads.map { payloadName(it.type) }}")
+
+                // 打印服务端 IDr 和 X.509 证书（方便确认连对了运营商 ePDG）
+                respPayloads.firstOrNull { it.type == PL_IDR }?.let { idrPl ->
+                    val idStr = decodeIdBody(idrPl.body)
+                    log("    服务端 IDr : $idStr")
+                }
+                respPayloads.filter { it.type == PL_CERT }.forEachIndexed { idx, certPl ->
+                    log("    服务端证书#$idx: ${summarizeCertPayload(certPl.body)}")
+                }
+
+                // 检查 Notify
+                val notifies = respPayloads.filter { it.type == PL_NOTIFY }.map { parseNotify(it.body) }
+                for (n in notifies) {
+                    log("    Notify: ${notifyName(n.type)} (${n.type}), data=${HexUtils.bytesToHex(n.data)}")
+                }
+
+                // 如果已经发送最终 AUTH 且收到 CP / SA，直接胜利！
+                val cpPl = respPayloads.firstOrNull { it.type == PL_CP }
+                val sar2Pl = respPayloads.firstOrNull { it.type == PL_SA }
+                if (cpPl != null || (sentFinalAuth && sar2Pl != null)) {
+                    log("\n🎉🎉🎉 IKE_AUTH 全部完成！ePDG 隧道建立成功！")
+                    val baseResult = parseFinalSuccess(
+                        cpBody = cpPl?.body,
+                        sar2Body = sar2Pl?.body,
+                        ikeKeys = ikeKeys,
+                        ni = ni,
+                        nr = nr,
+                        childSpiI = childSpiI,
+                        log = log
+                    )
+                    if (keepAlive && baseResult.liveTunnel == null && sar2Pl != null) {
+                        val (childSuite, childSpiRBytes) = parseChosenChildProposal(sar2Pl.body)
+                        val childKeys = IkeCrypto.deriveChildSaKeys(
+                            ikeKeys = ikeKeys,
+                            childSuite = childSuite,
+                            ni = ni,
+                            nr = nr,
+                            spiI = childSpiI,
+                            spiR = childSpiRBytes
+                        )
+                        keepSocketOpen = true
+                        return baseResult.copy(
+                            negotiatedChildSuite = childSuite.toString(),
+                            liveTunnel = LiveEpdgTunnel(
+                                socket = socket,
+                                remoteAddr = remoteAddr,
+                                remotePort = targetPort,
+                                useNonEspMarkerForIke = usePort4500,
+                                spiI = spiI,
+                                spiR = spiR,
+                                ikeKeys = ikeKeys,
+                                childKeys = childKeys,
+                                nextIkeMsgId = msgId + 1,
+                                internalIpv4 = baseResult.internalIpv4,
+                                internalIpv6 = baseResult.internalIpv6,
+                                pcscfIpv4 = baseResult.pcscfIpv4,
+                                pcscfIpv6 = baseResult.pcscfIpv6
+                            )
+                        )
+                    }
+                    // 单次连通性测试模式：礼貌发送 INFORMATIONAL DELETE 释放测试隧道
+                    try {
+                        msgId++
+                        val delBody = byteArrayOf(1, 0, 0, 0) // Protocol=IKE(1), SPI size=0, Num SPIs=0
+                        log("\n>>> [清理] 发送 INFORMATIONAL DELETE 释放测试隧道...")
+                        sendEncryptedAndReceive(
+                            socket, remoteAddr, targetPort, usePort4500,
+                            ikeKeys, spiI, spiR, EXCH_INFORMATIONAL, msgId,
+                            listOf(Payload(PL_DELETE, delBody)), log
+                        )
+                    } catch (_: Throwable) {
+                    }
+                    return baseResult
+                }
+
+                // 检查致命错误 Notify
+                val errNotify = notifies.firstOrNull { it.type in 1..16383 }
+                if (errNotify != null && respPayloads.none { it.type == PL_EAP }) {
+                    val reason = "ePDG 拒绝 IKE_AUTH: ${notifyName(errNotify.type)} (${errNotify.type})"
+                    log("❌ $reason")
+                    return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason)
+                }
+
+                // 处理 EAP 载荷
+                val eapPl = respPayloads.firstOrNull { it.type == PL_EAP }
+                    ?: return EpdgResult(
+                        false,
+                        negotiatedIkeSuite = suite.toString(),
+                        failureReason = "IKE_AUTH 响应既无 EAP 也无 CP 载荷: ${respPayloads.map { payloadName(it.type) }}"
+                    )
+
+                val eap = EapAkaCrypto.parseEap(eapPl.body)
+                log("    EAP 报文: code=${eap.code} (1=Req,3=Succ,4=Fail), id=${eap.identifier}, type=${eap.type} (23=AKA,50=AKA'), subtype=${eap.subtype}")
+
+                when (eap.code) {
+                    EapAkaCrypto.EAP_CODE_FAILURE -> {
+                        val reason = "运营商返回 EAP-Failure (鉴权未通过或该卡未开通 VoWiFi 业务)"
+                        log("❌ $reason")
+                        return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason)
+                    }
+
+                    EapAkaCrypto.EAP_CODE_SUCCESS -> {
+                        val validMsk = msk
+                            ?: return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "收到 EAP-Success 但尚未生成 MSK")
+                        log("✅ 收到 EAP-Success！正在用 MSK 计算最终 IKE AUTH 载荷...")
+
+                        // RFC 7296 Section 2.15 & 2.16:
+                        // InitiatorSignedOctets = RealMessage1 | Nr | prf(SK_pi, IDi')
+                        val prfIdi = IkeCrypto.prf(suite.prfId, ikeKeys.skPi, idiBody)
+                        val signedOctets = ByteArray(realMessage1.size + nr.size + prfIdi.size)
+                        System.arraycopy(realMessage1, 0, signedOctets, 0, realMessage1.size)
+                        System.arraycopy(nr, 0, signedOctets, realMessage1.size, nr.size)
+                        System.arraycopy(prfIdi, 0, signedOctets, realMessage1.size + nr.size, prfIdi.size)
+
+                        val authKey = IkeCrypto.prf(
+                            suite.prfId,
+                            validMsk,
+                            "Key Pad for IKEv2".toByteArray(Charsets.US_ASCII)
+                        )
+                        val authMac = IkeCrypto.prf(suite.prfId, authKey, signedOctets)
+                        val authBody = ByteArray(4 + authMac.size)
+                        authBody[0] = 2 // Shared Key Message Integrity Code
+                        System.arraycopy(authMac, 0, authBody, 4, authMac.size)
+
+                        sentFinalAuth = true
+                        msgId++
+                        log("\n>>> [Step 4] 发送最终 IKE_AUTH #$msgId (携带 MSK AUTH)...")
+                        respPayloads = sendEncryptedAndReceive(
+                            socket, remoteAddr, targetPort, usePort4500,
+                            ikeKeys, spiI, spiR, EXCH_IKE_AUTH, msgId,
+                            listOf(Payload(PL_AUTH, authBody)), log
+                        ) ?: return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "最终 IKE_AUTH 超时无响应")
+                    }
+
+                    EapAkaCrypto.EAP_CODE_REQUEST -> {
+                        val eapResponse: ByteArray = when {
+                            eap.type == EapAkaCrypto.EAP_TYPE_IDENTITY -> {
+                                log("    -> 回复 EAP-Response/Identity (${maskNaiForLog(identity)})")
+                                EapAkaCrypto.buildEapIdentityResponse(eap.identifier, identity)
+                            }
+                            (eap.type == EapAkaCrypto.EAP_TYPE_AKA || eap.type == EapAkaCrypto.EAP_TYPE_AKA_PRIME) &&
+                                eap.subtype == EapAkaCrypto.SUBTYPE_AKA_IDENTITY -> {
+                                if (eap.type == EapAkaCrypto.EAP_TYPE_AKA_PRIME && naiOverride.isBlank()) {
+                                    identity = profile.defaultEapAkaPrimeNai
+                                }
+                                log("    -> 回复 AKA-Identity (${maskNaiForLog(identity)})")
+                                EapAkaCrypto.buildAkaIdentityResponse(eap.identifier, eap.type, identity)
+                            }
+                            (eap.type == EapAkaCrypto.EAP_TYPE_AKA || eap.type == EapAkaCrypto.EAP_TYPE_AKA_PRIME) &&
+                                eap.subtype == EapAkaCrypto.SUBTYPE_AKA_CHALLENGE -> {
+                                val rand = EapAkaCrypto.extractRand(eap)
+                                val autn = EapAkaCrypto.extractAutn(eap)
+                                if (rand == null || autn == null) {
+                                    return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "AKA-Challenge 缺少 AT_RAND 或 AT_AUTN")
+                                }
+                                log("    收到真实 ${if (eap.type == 50) "EAP-AKA'" else "EAP-AKA"} 挑战:")
+                                log("      RAND = ${HexUtils.bytesToHex(rand)}")
+                                log("      AUTN = ${HexUtils.bytesToHex(autn)}")
+                                log("    -> 调用 OMAPI USIM 执行硬件 AUTHENTICATE...")
+
+                                when (val akaRes = usimClient.authenticateAka(rand, autn, log)) {
+                                    is AkaAuthResult.SyncFailure -> {
+                                        log("    -> 发送 AKA-Synchronization-Failure (携带 14B AUTS) 同步 SQN...")
+                                        EapAkaCrypto.buildAkaSyncFailureResponse(eap.identifier, eap.type, akaRes.auts)
+                                    }
+                                    is AkaAuthResult.Error -> {
+                                        val reason = "OMAPI USIM 鉴权失败: ${akaRes.message} (${akaRes.rawHex})"
+                                        log("❌ $reason")
+                                        return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason)
+                                    }
+                                    is AkaAuthResult.Success -> {
+                                        val keys = if (eap.type == EapAkaCrypto.EAP_TYPE_AKA_PRIME) {
+                                            val netName = EapAkaCrypto.extractKdfInput(eap)
+                                                ?: "WLAN".toByteArray(Charsets.US_ASCII)
+                                            log("      EAP-AKA' KDF_INPUT = ${String(netName, Charsets.US_ASCII)}")
+                                            EapAkaCrypto.deriveEapAkaPrimeKeys(identity, akaRes.ck, akaRes.ik, autn, netName)
+                                        } else {
+                                            EapAkaCrypto.deriveEapAkaKeys(identity, akaRes.ck, akaRes.ik)
+                                        }
+
+                                        val macOk = EapAkaCrypto.verifyAtMac(eap, keys)
+                                        log("      服务端 AT_MAC 校验: ${if (macOk) "✅ 通过" else "⚠️ 不匹配 (可能 NAI 前缀/身份与服务端预期不一致，仍继续发送响应测试)"}")
+                                        msk = keys.msk
+
+                                        EapAkaCrypto.buildAkaChallengeResponse(
+                                            identifier = eap.identifier,
+                                            eapType = eap.type,
+                                            res = akaRes.res,
+                                            keys = keys
+                                        )
+                                    }
+                                }
+                            }
+                            (eap.type == EapAkaCrypto.EAP_TYPE_AKA || eap.type == EapAkaCrypto.EAP_TYPE_AKA_PRIME) &&
+                                eap.subtype == EapAkaCrypto.SUBTYPE_AKA_NOTIFICATION -> {
+                                val code = EapAkaCrypto.extractNotificationCode(eap)
+                                log("    ⚠️ 收到 AKA-Notification, code=$code (0x${String.format("%04X", code ?: 0)})")
+                                EapAkaCrypto.buildAkaNotificationResponse(eap.identifier, eap.type)
+                            }
+                            else -> {
+                                val reason = "不支持的 EAP 请求: type=${eap.type}, subtype=${eap.subtype}"
+                                log("❌ $reason")
+                                return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason)
+                            }
+                        }
+
+                        msgId++
+                        log("\n>>> [Step 3] 发送 IKE_AUTH #$msgId (携带 EAP-Response, ${eapResponse.size}B)...")
+                        respPayloads = sendEncryptedAndReceive(
+                            socket, remoteAddr, targetPort, usePort4500,
+                            ikeKeys, spiI, spiR, EXCH_IKE_AUTH, msgId,
+                            listOf(Payload(PL_EAP, eapResponse)), log
+                        ) ?: return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "IKE_AUTH #$msgId 超时无响应")
+                    }
+
+                    else -> {
+                        return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "未知 EAP Code: ${eap.code}")
+                    }
+                }
+            }
+
+            return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "EAP 交互轮次超限")
+        } catch (e: Throwable) {
+            val msg = "IKEv2 过程异常: ${e.javaClass.simpleName}: ${e.message}"
+            log("❌ $msg")
+            return EpdgResult(false, failureReason = msg)
+        } finally {
+            if (!keepSocketOpen) {
+                try { socket.close() } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    /**
+     * 发送加密 IKE 报文并接收响应（自动支持 RFC 7383 SKF 分片重组）
+     */
+    private fun sendEncryptedAndReceive(
+        socket: DatagramSocket,
+        remoteAddr: InetAddress,
+        port: Int,
+        addNonEspMarker: Boolean,
+        keys: IkeCrypto.IkeSaKeys,
+        spiI: ByteArray,
+        spiR: ByteArray,
+        exchangeType: Int,
+        messageId: Int,
+        innerPayloads: List<Payload>,
+        log: (String) -> Unit
+    ): List<Payload>? {
+        val (firstInnerType, innerBytes) = encodePayloadChain(innerPayloads)
+        val packet = IkeCrypto.buildEncryptedIkeMessage(
+            keys = keys,
+            spiI = spiI,
+            spiR = spiR,
+            exchangeType = exchangeType,
+            flags = FLAG_INITIATOR,
+            messageId = messageId,
+            firstInnerPayloadType = firstInnerType,
+            innerPlaintext = innerBytes
+        )
+
+        val wireBytes = wrapUdpWire(packet, addNonEspMarker)
+        val fragMap = mutableMapOf<Int, ByteArray>()
+        var totalFrags = -1
+        var firstInnerFromFrag1 = PL_NONE
+
+        for (retry in 1..2) {
+            socket.send(DatagramPacket(wireBytes, wireBytes.size, remoteAddr, port))
+            val deadline = System.currentTimeMillis() + 7000
+            while (System.currentTimeMillis() < deadline) {
+                val buf = ByteArray(8192)
+                val dp = DatagramPacket(buf, buf.size)
+                try {
+                    socket.receive(dp)
+                } catch (_: SocketTimeoutException) {
+                    break
+                }
+                val unwrapped = unwrapUdpWire(buf.copyOfRange(0, dp.length), addNonEspMarker)
+                if (unwrapped.size < 28) continue
+                val ikeLen = readInt32(unwrapped, 24)
+                val raw = if (ikeLen in 28..unwrapped.size) unwrapped.copyOfRange(0, ikeLen) else unwrapped
+                val respMsgId = readInt32(raw, 20)
+                if (respMsgId != messageId) continue
+
+                val nextPl = raw[16].toInt() and 0xFF
+                if (nextPl == PL_SK) {
+                    val innerFirst = raw[28].toInt() and 0xFF
+                    val plain = IkeCrypto.decryptSkOrSkfPayload(keys, raw, 32)
+                    return parsePayloads(innerFirst, plain, 0, plain.size)
+                } else if (nextPl == PL_SKF) {
+                    // RFC 7383 IKEv2 分片重组
+                    if (raw.size < 36) continue
+                    val innerFirst = raw[28].toInt() and 0xFF
+                    val fragNum = readUInt16(raw, 32)
+                    val total = readUInt16(raw, 34)
+                    val plainFrag = IkeCrypto.decryptSkOrSkfPayload(keys, raw, 36)
+                    log("    收到 IKEv2 分片 (SKF) $fragNum/$total (${plainFrag.size}B 明文)")
+                    fragMap[fragNum] = plainFrag
+                    totalFrags = total
+                    if (fragNum == 1) firstInnerFromFrag1 = innerFirst
+
+                    if (totalFrags > 0 && fragMap.size == totalFrags) {
+                        val combined = ByteArrayOutputStream()
+                        for (i in 1..totalFrags) {
+                            combined.write(fragMap[i] ?: ByteArray(0))
+                        }
+                        val fullPlain = combined.toByteArray()
+                        log("    ✅ IKEv2 分片重组完成 (共 $totalFrags 片, ${fullPlain.size}B)")
+                        return parsePayloads(firstInnerFromFrag1, fullPlain, 0, fullPlain.size)
+                    }
+                } else {
+                    // 极少数情况服务端返回明文 Notify
+                    return parsePayloads(nextPl, raw, 28, raw.size)
+                }
+            }
+            if (retry == 1) log("    ↻ 等待响应超时，重发报文 (msgId=$messageId)...")
+        }
+        return null
+    }
+
+    private fun sendAndReceive(
+        socket: DatagramSocket,
+        remoteAddr: InetAddress,
+        port: Int,
+        addNonEspMarker: Boolean,
+        ikePacket: ByteArray,
+        log: (String) -> Unit
+    ): ByteArray? {
+        val wire = wrapUdpWire(ikePacket, addNonEspMarker)
+        for (retry in 1..2) {
+            socket.send(DatagramPacket(wire, wire.size, remoteAddr, port))
+            val buf = ByteArray(8192)
+            val dp = DatagramPacket(buf, buf.size)
+            try {
+                socket.receive(dp)
+                return unwrapUdpWire(buf.copyOfRange(0, dp.length), addNonEspMarker)
+            } catch (_: SocketTimeoutException) {
+                if (retry == 1) log("    ↻ UDP :$port 超时，重试一次...")
+            }
+        }
+        return null
+    }
+
+    private fun wrapUdpWire(ikePacket: ByteArray, addNonEspMarker: Boolean): ByteArray {
+        if (!addNonEspMarker) return ikePacket
+        val out = ByteArray(4 + ikePacket.size)
+        System.arraycopy(ikePacket, 0, out, 4, ikePacket.size)
+        return out
+    }
+
+    private fun unwrapUdpWire(raw: ByteArray, stripNonEspMarker: Boolean): ByteArray {
+        if (!stripNonEspMarker) return raw
+        if (raw.size >= 4 && raw[0].toInt() == 0 && raw[1].toInt() == 0 && raw[2].toInt() == 0 && raw[3].toInt() == 0) {
+            return raw.copyOfRange(4, raw.size)
+        }
+        return raw
+    }
+
+    private fun resolveLocalAddressFor(remote: InetAddress): InetAddress {
+        val probe = DatagramSocket()
+        return try {
+            probe.connect(remote, 500)
+            probe.localAddress ?: InetAddress.getByName("0.0.0.0")
+        } finally {
+            probe.close()
+        }
+    }
+
+    private fun computeNatHash(spiI: ByteArray, spiR: ByteArray, addr: InetAddress, port: Int): ByteArray {
+        val portBytes = byteArrayOf(((port ushr 8) and 0xFF).toByte(), (port and 0xFF).toByte())
+        return IkeCrypto.sha1(spiI, spiR, addr.address, portBytes)
+    }
+
+    private fun encodeUnencryptedIkeMessage(
+        spiI: ByteArray,
+        spiR: ByteArray,
+        exchangeType: Int,
+        flags: Int,
+        messageId: Int,
+        payloads: List<Payload>
+    ): ByteArray {
+        val (firstType, body) = encodePayloadChain(payloads)
+        val totalLen = 28 + body.size
+        val packet = ByteArray(totalLen)
+        IkeCrypto.writeIkeHeader(packet, spiI, spiR, firstType, exchangeType, flags, messageId, totalLen)
+        System.arraycopy(body, 0, packet, 28, body.size)
+        return packet
+    }
+
+    private fun encodePayloadChain(payloads: List<Payload>): Pair<Int, ByteArray> {
+        if (payloads.isEmpty()) return PL_NONE to ByteArray(0)
+        val out = ByteArrayOutputStream()
+        for (i in payloads.indices) {
+            val pl = payloads[i]
+            val nextType = if (i + 1 < payloads.size) payloads[i + 1].type else PL_NONE
+            val totalLen = 4 + pl.body.size
+            out.write(nextType)
+            out.write(0)
+            out.write((totalLen ushr 8) and 0xFF)
+            out.write(totalLen and 0xFF)
+            out.write(pl.body)
+        }
+        return payloads[0].type to out.toByteArray()
+    }
+
+    private fun parsePayloads(firstType: Int, data: ByteArray, startOffset: Int, endOffset: Int): List<Payload> {
+        val list = mutableListOf<Payload>()
+        var curType = firstType
+        var pos = startOffset
+        while (curType != PL_NONE && pos + 4 <= endOffset) {
+            val nextType = data[pos].toInt() and 0xFF
+            val len = readUInt16(data, pos + 2)
+            if (len < 4 || pos + len > endOffset) break
+            list.add(Payload(curType, data.copyOfRange(pos + 4, pos + len)))
+            pos += len
+            curType = nextType
+        }
+        return list
+    }
+
+    /**
+     * 构造兼容性最广的 IKE_SA_INIT SAi1 提议（CBC 套件 + AES-GCM 套件）
+     */
+    private fun buildIkeSaProposals(): ByteArray {
+        val prop1Transforms = listOf(
+            // ENCR: AES-CBC 256 & 128
+            buildTransform(1, IkeCrypto.ENCR_AES_CBC, 256),
+            buildTransform(1, IkeCrypto.ENCR_AES_CBC, 128),
+            // PRF: SHA256, SHA1, SHA384, SHA512
+            buildTransform(2, IkeCrypto.PRF_HMAC_SHA2_256),
+            buildTransform(2, IkeCrypto.PRF_HMAC_SHA1),
+            buildTransform(2, IkeCrypto.PRF_HMAC_SHA2_384),
+            buildTransform(2, IkeCrypto.PRF_HMAC_SHA2_512),
+            // INTEG: SHA256-128, SHA1-96, SHA384-192, SHA512-256
+            buildTransform(3, IkeCrypto.INTEG_AUTH_HMAC_SHA2_256_128),
+            buildTransform(3, IkeCrypto.INTEG_AUTH_HMAC_SHA1_96),
+            buildTransform(3, IkeCrypto.INTEG_AUTH_HMAC_SHA2_384_192),
+            buildTransform(3, IkeCrypto.INTEG_AUTH_HMAC_SHA2_512_256),
+            // DH: 14, 19, 2, 15, 16, 20
+            buildTransform(4, IkeCrypto.DH_GROUP_14),
+            buildTransform(4, IkeCrypto.DH_GROUP_19),
+            buildTransform(4, IkeCrypto.DH_GROUP_2),
+            buildTransform(4, IkeCrypto.DH_GROUP_15),
+            buildTransform(4, IkeCrypto.DH_GROUP_16),
+            buildTransform(4, IkeCrypto.DH_GROUP_20)
+        )
+        val prop2Transforms = listOf(
+            buildTransform(1, IkeCrypto.ENCR_AES_GCM_16, 256),
+            buildTransform(1, IkeCrypto.ENCR_AES_GCM_16, 128),
+            buildTransform(2, IkeCrypto.PRF_HMAC_SHA2_256),
+            buildTransform(2, IkeCrypto.PRF_HMAC_SHA2_384),
+            buildTransform(2, IkeCrypto.PRF_HMAC_SHA1),
+            buildTransform(4, IkeCrypto.DH_GROUP_14),
+            buildTransform(4, IkeCrypto.DH_GROUP_19),
+            buildTransform(4, IkeCrypto.DH_GROUP_15),
+            buildTransform(4, IkeCrypto.DH_GROUP_20)
+        )
+        val out = ByteArrayOutputStream()
+        out.write(buildProposal(isLast = false, proposalNum = 1, protocolId = 1, spi = ByteArray(0), transforms = prop1Transforms))
+        out.write(buildProposal(isLast = true, proposalNum = 2, protocolId = 1, spi = ByteArray(0), transforms = prop2Transforms))
+        return out.toByteArray()
+    }
+
+    private fun buildChildSaProposals(spi: ByteArray): ByteArray {
+        val prop1 = listOf(
+            buildTransform(1, IkeCrypto.ENCR_AES_CBC, 256),
+            buildTransform(1, IkeCrypto.ENCR_AES_CBC, 128),
+            buildTransform(3, IkeCrypto.INTEG_AUTH_HMAC_SHA2_256_128),
+            buildTransform(3, IkeCrypto.INTEG_AUTH_HMAC_SHA1_96),
+            buildTransform(5, 0) // ESN = No ESN
+        )
+        val prop2 = listOf(
+            buildTransform(1, IkeCrypto.ENCR_AES_GCM_16, 256),
+            buildTransform(1, IkeCrypto.ENCR_AES_GCM_16, 128),
+            buildTransform(5, 0)
+        )
+        val out = ByteArrayOutputStream()
+        out.write(buildProposal(isLast = false, proposalNum = 1, protocolId = 3, spi = spi, transforms = prop1))
+        out.write(buildProposal(isLast = true, proposalNum = 2, protocolId = 3, spi = spi, transforms = prop2))
+        return out.toByteArray()
+    }
+
+    private fun buildProposal(
+        isLast: Boolean,
+        proposalNum: Int,
+        protocolId: Int,
+        spi: ByteArray,
+        transforms: List<ByteArray>
+    ): ByteArray {
+        val tfBytes = ByteArrayOutputStream()
+        for (i in transforms.indices) {
+            val t = transforms[i].copyOf()
+            t[0] = if (i + 1 < transforms.size) 3 else 0 // 3=more transforms, 0=last
+            tfBytes.write(t)
+        }
+        val tfAll = tfBytes.toByteArray()
+        val totalLen = 8 + spi.size + tfAll.size
+        val out = ByteArrayOutputStream()
+        out.write(if (isLast) 0 else 2) // 2=more proposals, 0=last
+        out.write(0)
+        out.write((totalLen ushr 8) and 0xFF)
+        out.write(totalLen and 0xFF)
+        out.write(proposalNum)
+        out.write(protocolId)
+        out.write(spi.size)
+        out.write(transforms.size)
+        out.write(spi)
+        out.write(tfAll)
+        return out.toByteArray()
+    }
+
+    private fun buildTransform(type: Int, id: Int, keyLenBits: Int? = null): ByteArray {
+        val len = if (keyLenBits != null) 12 else 8
+        val out = ByteArray(len)
+        out[0] = 3
+        out[1] = 0
+        out[2] = ((len ushr 8) and 0xFF).toByte()
+        out[3] = (len and 0xFF).toByte()
+        out[4] = type.toByte()
+        out[5] = 0
+        out[6] = ((id ushr 8) and 0xFF).toByte()
+        out[7] = (id and 0xFF).toByte()
+        if (keyLenBits != null) {
+            out[8] = 0x80.toByte() // TV format, Key Length (14)
+            out[9] = 14
+            out[10] = ((keyLenBits ushr 8) and 0xFF).toByte()
+            out[11] = (keyLenBits and 0xFF).toByte()
+        }
+        return out
+    }
+
+    private fun parseChosenIkeProposal(saBody: ByteArray): IkeCrypto.NegotiatedIkeSuite {
+        val spiSize = saBody[6].toInt() and 0xFF
+        val numTransforms = saBody[7].toInt() and 0xFF
+        var pos = 8 + spiSize
+        var encrId = IkeCrypto.ENCR_AES_CBC
+        var encrBits = 128
+        var prfId = IkeCrypto.PRF_HMAC_SHA2_256
+        var integId = 0
+        var dhGroup = IkeCrypto.DH_GROUP_14
+
+        for (i in 0 until numTransforms) {
+            if (pos + 8 > saBody.size) break
+            val tLen = readUInt16(saBody, pos + 2)
+            val tType = saBody[pos + 4].toInt() and 0xFF
+            val tId = readUInt16(saBody, pos + 6)
+            when (tType) {
+                1 -> {
+                    encrId = tId
+                    if (tLen >= 12 && (saBody[pos + 8].toInt() and 0x80) != 0 && (saBody[pos + 9].toInt() and 0xFF) == 14) {
+                        encrBits = readUInt16(saBody, pos + 10)
+                    }
+                }
+                2 -> prfId = tId
+                3 -> integId = tId
+                4 -> dhGroup = tId
+            }
+            pos += tLen
+        }
+        return IkeCrypto.NegotiatedIkeSuite(encrId, encrBits, prfId, integId, dhGroup)
+    }
+
+    private fun buildKeBody(dhGroup: Int, pubBytes: ByteArray): ByteArray {
+        val out = ByteArray(4 + pubBytes.size)
+        out[0] = ((dhGroup ushr 8) and 0xFF).toByte()
+        out[1] = (dhGroup and 0xFF).toByte()
+        System.arraycopy(pubBytes, 0, out, 4, pubBytes.size)
+        return out
+    }
+
+    private fun buildIdBody(idType: Int, value: ByteArray): ByteArray {
+        val out = ByteArray(4 + value.size)
+        out[0] = idType.toByte()
+        System.arraycopy(value, 0, out, 4, value.size)
+        return out
+    }
+
+    private fun decodeIdBody(body: ByteArray): String {
+        if (body.size <= 4) return "(empty)"
+        val idType = body[0].toInt() and 0xFF
+        val data = body.copyOfRange(4, body.size)
+        return when (idType) {
+            1 -> try { InetAddress.getByAddress(data).hostAddress ?: HexUtils.bytesToHex(data) } catch (_: Throwable) { HexUtils.bytesToHex(data) }
+            2, 3 -> "type=$idType (${String(data, Charsets.UTF_8)})"
+            else -> "type=$idType (${HexUtils.bytesToHex(data)})"
+        }
+    }
+
+    private fun buildNotifyBody(protocolId: Int, spi: ByteArray, notifyType: Int, data: ByteArray): ByteArray {
+        val out = ByteArray(4 + spi.size + data.size)
+        out[0] = protocolId.toByte()
+        out[1] = spi.size.toByte()
+        out[2] = ((notifyType ushr 8) and 0xFF).toByte()
+        out[3] = (notifyType and 0xFF).toByte()
+        System.arraycopy(spi, 0, out, 4, spi.size)
+        System.arraycopy(data, 0, out, 4 + spi.size, data.size)
+        return out
+    }
+
+    private data class NotifyInfo(val protocolId: Int, val type: Int, val data: ByteArray)
+
+    private fun parseNotify(body: ByteArray): NotifyInfo {
+        if (body.size < 4) return NotifyInfo(0, 0, ByteArray(0))
+        val proto = body[0].toInt() and 0xFF
+        val spiSize = body[1].toInt() and 0xFF
+        val type = readUInt16(body, 2)
+        val dataStart = minOf(4 + spiSize, body.size)
+        return NotifyInfo(proto, type, body.copyOfRange(dataStart, body.size))
+    }
+
+    private fun buildCpRequestBody(): ByteArray {
+        val attrs = listOf(
+            CFG_INTERNAL_IP4_ADDRESS,
+            CFG_INTERNAL_IP4_DNS,
+            CFG_INTERNAL_IP6_ADDRESS,
+            CFG_INTERNAL_IP6_DNS,
+            CFG_P_CSCF_IP4_ADDRESS,
+            CFG_P_CSCF_IP6_ADDRESS
+        )
+        val out = ByteArrayOutputStream()
+        out.write(1) // CFG_REQUEST
+        out.write(0); out.write(0); out.write(0)
+        for (a in attrs) {
+            out.write((a ushr 8) and 0xFF)
+            out.write(a and 0xFF)
+            out.write(0); out.write(0) // length = 0
+        }
+        return out.toByteArray()
+    }
+
+    private fun buildAllTrafficSelectors(): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(2) // Number of TS = 2 (IPv4 + IPv6)
+        out.write(0); out.write(0); out.write(0)
+        // TS_IPV4_ADDR_RANGE (Type=7, Len=16): 0.0.0.0 - 255.255.255.255, port 0-65535
+        out.write(byteArrayOf(
+            7, 0, 0, 16,
+            0, 0, 0xFF.toByte(), 0xFF.toByte(),
+            0, 0, 0, 0,
+            0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte()
+        ))
+        // TS_IPV6_ADDR_RANGE (Type=8, Len=40): :: - ffff:...ffff, port 0-65535
+        out.write(byteArrayOf(8, 0, 0, 40, 0, 0, 0xFF.toByte(), 0xFF.toByte()))
+        out.write(ByteArray(16))
+        out.write(ByteArray(16) { 0xFF.toByte() })
+        return out.toByteArray()
+    }
+
+    private fun parseChosenChildProposal(saBody: ByteArray): Pair<IkeCrypto.NegotiatedChildSuite, ByteArray> {
+        val spiSize = saBody[6].toInt() and 0xFF
+        val numTransforms = saBody[7].toInt() and 0xFF
+        val spiR = if (spiSize > 0 && 8 + spiSize <= saBody.size) {
+            saBody.copyOfRange(8, 8 + spiSize)
+        } else {
+            ByteArray(4)
+        }
+        var pos = 8 + spiSize
+        var encrId = IkeCrypto.ENCR_AES_CBC
+        var encrBits = 128
+        var integId = 0
+        for (i in 0 until numTransforms) {
+            if (pos + 8 > saBody.size) break
+            val tLen = readUInt16(saBody, pos + 2)
+            val tType = saBody[pos + 4].toInt() and 0xFF
+            val tId = readUInt16(saBody, pos + 6)
+            when (tType) {
+                1 -> {
+                    encrId = tId
+                    if (tLen >= 12 && (saBody[pos + 8].toInt() and 0x80) != 0 && (saBody[pos + 9].toInt() and 0xFF) == 14) {
+                        encrBits = readUInt16(saBody, pos + 10)
+                    }
+                }
+                3 -> integId = tId
+            }
+            pos += tLen
+        }
+        return IkeCrypto.NegotiatedChildSuite(encrId, encrBits, integId) to spiR
+    }
+
+    private fun parseFinalSuccess(
+        cpBody: ByteArray?,
+        sar2Body: ByteArray?,
+        ikeKeys: IkeCrypto.IkeSaKeys,
+        ni: ByteArray,
+        nr: ByteArray,
+        childSpiI: ByteArray,
+        log: (String) -> Unit
+    ): EpdgResult {
+        val suite = ikeKeys.suite
+        val ipv4s = mutableListOf<String>()
+        val ipv6s = mutableListOf<String>()
+        val pcscf4s = mutableListOf<String>()
+        val pcscf6s = mutableListOf<String>()
+        val dns = mutableListOf<String>()
+        val extras = mutableListOf<String>()
+
+        if (cpBody != null && cpBody.size >= 4) {
+            var pos = 4
+            while (pos + 4 <= cpBody.size) {
+                val attrType = readUInt16(cpBody, pos) and 0x7FFF
+                val attrLen = readUInt16(cpBody, pos + 2)
+                if (pos + 4 + attrLen > cpBody.size) break
+                val v = cpBody.copyOfRange(pos + 4, pos + 4 + attrLen)
+                pos += 4 + attrLen
+
+                when (attrType) {
+                    CFG_INTERNAL_IP4_ADDRESS -> if (v.size == 4) ipv4s.add(InetAddress.getByAddress(v).hostAddress ?: "")
+                    CFG_INTERNAL_IP4_NETMASK -> if (v.size == 4) extras.add("NETMASK4=${InetAddress.getByAddress(v).hostAddress}")
+                    CFG_INTERNAL_IP4_DNS -> if (v.size == 4) dns.add(InetAddress.getByAddress(v).hostAddress ?: "")
+                    CFG_INTERNAL_IP6_ADDRESS -> if (v.size >= 16) {
+                        val ip = InetAddress.getByAddress(v.copyOfRange(0, 16)).hostAddress ?: ""
+                        val prefix = if (v.size >= 17) "/${v[16].toInt() and 0xFF}" else ""
+                        ipv6s.add("$ip$prefix")
+                    }
+                    CFG_INTERNAL_IP6_DNS -> if (v.size == 16) dns.add(InetAddress.getByAddress(v).hostAddress ?: "")
+                    CFG_P_CSCF_IP4_ADDRESS -> if (v.size == 4) pcscf4s.add(InetAddress.getByAddress(v).hostAddress ?: "")
+                    CFG_P_CSCF_IP6_ADDRESS -> if (v.size == 16) pcscf6s.add(InetAddress.getByAddress(v).hostAddress ?: "")
+                    else -> {
+                        val parsed = when (v.size) {
+                            4 -> InetAddress.getByAddress(v).hostAddress
+                            16 -> InetAddress.getByAddress(v).hostAddress
+                            else -> HexUtils.bytesToHex(v)
+                        }
+                        extras.add("Attr($attrType)=$parsed")
+                    }
+                }
+            }
+        }
+
+        var childSpiR = ""
+        var childSuiteStr = ""
+        if (sar2Body != null && sar2Body.size >= 8) {
+            val (cSuite, spiRBytes) = parseChosenChildProposal(sar2Body)
+            childSpiR = HexUtils.bytesToHex(spiRBytes)
+            childSuiteStr = cSuite.toString()
+        }
+
+        log("========================================")
+        log("【ePDG 建链成功：运营商下发参数】")
+        log("========================================")
+        log("协商 IKE 套件   : $suite")
+        log("协商 Child ESP  : $childSuiteStr")
+        log("Child ESP SPI   : in=${HexUtils.bytesToHex(childSpiI)} / out=$childSpiR")
+        log("IMS 内网 IPv4   : ${ipv4s.ifEmpty { listOf("(无)") }.joinToString()}")
+        log("IMS 内网 IPv6   : ${ipv6s.ifEmpty { listOf("(无)") }.joinToString()}")
+        log("P-CSCF IPv4     : ${pcscf4s.ifEmpty { listOf("(无)") }.joinToString()}")
+        log("P-CSCF IPv6     : ${pcscf6s.ifEmpty { listOf("(无)") }.joinToString()}")
+        log("DNS 服务器      : ${dns.ifEmpty { listOf("(无)") }.joinToString()}")
+        if (extras.isNotEmpty()) {
+            log("其他 CP 属性    : ${extras.joinToString()}")
+        }
+
+        return EpdgResult(
+            success = true,
+            internalIpv4 = ipv4s,
+            internalIpv6 = ipv6s,
+            pcscfIpv4 = pcscf4s,
+            pcscfIpv6 = pcscf6s,
+            dnsServers = dns,
+            extraAttrs = extras,
+            negotiatedIkeSuite = suite.toString(),
+            negotiatedChildSuite = childSuiteStr,
+            childSpiI = HexUtils.bytesToHex(childSpiI),
+            childSpiR = childSpiR
+        )
+    }
+
+    private fun summarizeCertPayload(body: ByteArray): String {
+        if (body.size < 2) return "(empty)"
+        val encoding = body[0].toInt() and 0xFF
+        if (encoding != 4) return "encoding=$encoding (${body.size - 1}B)"
+        return try {
+            val cf = CertificateFactory.getInstance("X.509")
+            val cert = cf.generateCertificate(ByteArrayInputStream(body, 1, body.size - 1)) as X509Certificate
+            "X.509 Subject=[${cert.subjectX500Principal.name}]"
+        } catch (e: Throwable) {
+            "X.509 解析失败 (${body.size - 1}B): ${e.message}"
+        }
+    }
+
+    private fun payloadName(t: Int): String = when (t) {
+        PL_SA -> "SA"
+        PL_KE -> "KE"
+        PL_IDI -> "IDi"
+        PL_IDR -> "IDr"
+        PL_CERT -> "CERT"
+        PL_AUTH -> "AUTH"
+        PL_NONCE -> "Nonce"
+        PL_NOTIFY -> "N"
+        PL_DELETE -> "D"
+        PL_TSI -> "TSi"
+        PL_TSR -> "TSr"
+        PL_SK -> "SK"
+        PL_CP -> "CP"
+        PL_EAP -> "EAP"
+        PL_SKF -> "SKF"
+        else -> "PL($t)"
+    }
+
+    private fun notifyName(t: Int): String = when (t) {
+        N_NO_PROPOSAL_CHOSEN -> "NO_PROPOSAL_CHOSEN"
+        N_INVALID_KE_PAYLOAD -> "INVALID_KE_PAYLOAD"
+        N_AUTHENTICATION_FAILED -> "AUTHENTICATION_FAILED"
+        N_INTERNAL_ADDRESS_FAILURE -> "INTERNAL_ADDRESS_FAILURE"
+        N_FAILED_CP_REQUIRED -> "FAILED_CP_REQUIRED"
+        N_TS_UNACCEPTABLE -> "TS_UNACCEPTABLE"
+        N_INITIAL_CONTACT -> "INITIAL_CONTACT"
+        N_NAT_DETECTION_SOURCE_IP -> "NAT_DETECTION_SOURCE_IP"
+        N_NAT_DETECTION_DESTINATION_IP -> "NAT_DETECTION_DESTINATION_IP"
+        N_COOKIE -> "COOKIE"
+        N_MOBIKE_SUPPORTED -> "MOBIKE_SUPPORTED"
+        N_IKEV2_FRAGMENTATION_SUPPORTED -> "IKEV2_FRAGMENTATION_SUPPORTED"
+        N_SIGNATURE_HASH_ALGORITHMS -> "SIGNATURE_HASH_ALGORITHMS"
+        10500 -> "3GPP_PDN_CONNECTION_REJECTION"
+        11000 -> "3GPP_NO_SUBSCRIPTION (可能未开通VoWiFi)"
+        11001 -> "3GPP_NETWORK_FAILURE"
+        else -> "NOTIFY_$t"
+    }
+
+    private fun maskNaiForLog(nai: String): String {
+        val at = nai.indexOf('@')
+        if (at <= 9) return nai
+        val user = nai.substring(0, at)
+        val domain = nai.substring(at)
+        return "${user.take(6)}******${user.takeLast(3)}$domain"
+    }
+
+    private fun readUInt16(data: ByteArray, offset: Int): Int =
+        ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+
+    private fun readInt32(data: ByteArray, offset: Int): Int =
+        ((data[offset].toInt() and 0xFF) shl 24) or
+            ((data[offset + 1].toInt() and 0xFF) shl 16) or
+            ((data[offset + 2].toInt() and 0xFF) shl 8) or
+            (data[offset + 3].toInt() and 0xFF)
+}
