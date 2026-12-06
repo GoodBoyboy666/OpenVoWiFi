@@ -1,6 +1,6 @@
 # OpenVoWiFi — 免 Root Android 独立 VoWiFi 客户端
 
-纯 Kotlin 实现、**零第三方依赖、零 NDK 编译、不占用 Android `VpnService`（不与现有 VPN/代理冲突）、不接管系统电话**的独立 VoWiFi 客户端。
+纯 Kotlin + Jetpack Compose (Material 3) 实现、**零 NDK 编译、不占用 Android `VpnService`（不与现有 VPN/代理冲突）、不接管系统电话**的独立 VoWiFi 客户端。
 
 适用于搭配支持 OMAPI USIM 访问的可移动 eUICC / 实体 eSIM 卡（支持自定义 ARA-M 或社区签名白名单）的 Android 9+ 设备。
 
@@ -14,7 +14,14 @@
 ## 代码结构
 ```text
 com.furwolf.openvowifi
-├── ui/       MainActivity.kt              # 短信 / 电话拨号 / 配置 / 日志与通话浮层界面
+├── ui/       MainActivity.kt              # ComponentActivity 与状态桥接
+│             theme/OpenVoWiFiTheme.kt     # Material 3 动态取色与深色模式主题
+│             screens/OpenVoWiFiApp.kt     # 主框架、顶部状态栏与底部导航
+│             screens/SmsScreens.kt        # 收件箱与气泡聊天界面
+│             screens/DialerScreen.kt      # 圆形拨号盘界面
+│             screens/CallOverlayScreen.kt # 微信式全屏语音通话界面
+│             screens/ConfigScreen.kt      # 分组卡片配置与诊断页
+│             screens/LogScreen.kt         # 暗黑终端彩色日志页
 ├── service/  VoWiFiForegroundService.kt   # 前台保活服务、系统通知与长短信重组
 ├── sim/      OmapiUsimClient.kt           # OMAPI USIM/ISIM 读卡与硬件 AKA 鉴权
 │             SimProbeEngine.kt            # SIM / OMAPI 兼容性诊断工具
