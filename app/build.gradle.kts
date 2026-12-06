@@ -5,12 +5,12 @@ plugins {
 
 android {
     namespace = "com.furwolf.openvowifi"
-    compileSdk = 34
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.furwolf.openvowifi"
         minSdk = 28
-        targetSdk = 34
+        targetSdk = 37
         versionCode = 2
         versionName = "1.0.1"
     }
