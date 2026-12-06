@@ -1,0 +1,118 @@
+name: Build & Draft Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag format & detect prerelease
+        id: tag_meta
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          echo "Detected tag: ${TAG}"
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '${TAG}' does not match SemVer format vX.Y.Z or vX.Y.Z-prerelease"
+            exit 1
+          fi
+
+          VERSION_NAME="${TAG#v}"
+          IS_PRERELEASE="false"
+          if [[ "${TAG}" =~ -(alpha|beta|rc|pre|dev)([.-][0-9A-Za-z.-]+)?$ ]] || [[ "${TAG}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "version_name=${VERSION_NAME}, is_prerelease=${IS_PRERELEASE}"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          SDK_MANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "${SDK_MANAGER}" ]; then
+            yes | "${SDK_MANAGER}" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: wrapper
+
+      - name: Build unsigned Release APK
+        shell: bash
+        run: |
+          if [ -x "./gradlew" ]; then
+            ./gradlew :app:assembleRelease -PappVersionName="${{ steps.tag_meta.outputs.version_name }}" --no-daemon
+          else
+            gradle :app:assembleRelease -PappVersionName="${{ steps.tag_meta.outputs.version_name }}" --no-daemon
+          fi
+
+      - name: Prepare release artifacts
+        id: artifact
+        shell: bash
+        run: |
+          TAG="${{ steps.tag_meta.outputs.tag }}"
+          SRC_APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*-unsigned.apk' | head -n 1)"
+          if [ -z "${SRC_APK}" ]; then
+            SRC_APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+          fi
+          if [ -z "${SRC_APK}" ] || [ ! -f "${SRC_APK}" ]; then
+            echo "::error::Release APK not found under app/build/outputs/apk/release"
+            exit 1
+          fi
+
+          mkdir -p release-artifacts
+          OUT_APK="release-artifacts/OpenVoWiFi-${TAG}-unsigned.apk"
+          cp "${SRC_APK}" "${OUT_APK}"
+          (cd release-artifacts && sha256sum "OpenVoWiFi-${TAG}-unsigned.apk" > "OpenVoWiFi-${TAG}-unsigned.apk.sha256")
+          ls -lh release-artifacts
+
+      - name: Create Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${{ steps.tag_meta.outputs.tag }}"
+          IS_PRERELEASE="${{ steps.tag_meta.outputs.is_prerelease }}"
+
+          EXTRA_FLAGS=()
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+
+          NOTES_FILE="release-notes.md"
+          cat <<EOF > "${NOTES_FILE}"
+          > **注意**：本安装包为**未签名（unsigned）** Release 产物，安装前请先使用您的 eUICC/SIM 卡 ARA-M 所授权的证书对 APK 进行签名。
+
+          EOF
+
+          gh release create "${TAG}" \
+            release-artifacts/OpenVoWiFi-"${TAG}"-unsigned.apk \
+            release-artifacts/OpenVoWiFi-"${TAG}"-unsigned.apk.sha256 \
+            --draft \
+            "${EXTRA_FLAGS[@]}" \
+            --title "OpenVoWiFi ${TAG}" \
+            --notes-file "${NOTES_FILE}" \
+            --generate-notes

@@ -14,7 +14,7 @@ android {
         minSdk = 28
         targetSdk = 37
         versionCode = 3
-        versionName = "2.0.0"
+        versionName = (project.findProperty("appVersionName") as? String) ?: "2.0.0"
     }
 
     buildTypes {
