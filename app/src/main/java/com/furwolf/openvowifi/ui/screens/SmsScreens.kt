@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -58,6 +59,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -336,6 +338,7 @@ fun SmsChatScreen(
     peer: String,
     messages: List<SmsMessageEntity>,
     isOnline: Boolean,
+    consumeStatusBarInset: Boolean = true,
     onBack: () -> Unit,
     onSendSms: (String) -> Unit,
     onCallPeer: () -> Unit,
@@ -344,12 +347,23 @@ fun SmsChatScreen(
 ) {
     var draft by remember { mutableStateOf("") }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    val listState = rememberLazyListState()
+    // 进入聊天页时直接定位到最后一条消息，避免从顶部闪滑到底部
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (messages.size - 1).coerceAtLeast(0)
+    )
+    var prevCount by remember(peer) { mutableIntStateOf(messages.size) }
+
+    LaunchedEffect(peer) {
+        if (messages.isNotEmpty()) {
+            listState.scrollToItem(messages.size - 1)
+        }
+    }
 
     LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
+        if (messages.size > prevCount && messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
         }
+        prevCount = messages.size
     }
 
     Column(
@@ -359,6 +373,7 @@ fun SmsChatScreen(
             .imePadding()
     ) {
         TopAppBar(
+            windowInsets = if (consumeStatusBarInset) TopAppBarDefaults.windowInsets else WindowInsets(0),
             colors = TopAppBarDefaults.topAppBarColors(
                 containerColor = MaterialTheme.colorScheme.surface
             ),

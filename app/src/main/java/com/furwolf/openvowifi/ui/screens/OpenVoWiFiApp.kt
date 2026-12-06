@@ -1,9 +1,13 @@
 package com.furwolf.openvowifi.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -18,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -120,76 +126,73 @@ fun OpenVoWiFiApp(
 ) {
     val inChatDetail = state.currentTab == 0 && state.activeChatPeer != null
     val hasActiveCall = state.activeCall != null && state.activeCall.state != ImsSipClient.CallState.IDLE
+    val showMiniCallBanner = hasActiveCall && state.callMinimized
     val showFullCallOverlay = hasActiveCall && !state.callMinimized
+
+    // 保留最近一次打开的联系人名，确保聊天页向右滑出动画期间不闪空
+    var lastChatPeer by remember { mutableStateOf(state.activeChatPeer) }
+    if (state.activeChatPeer != null) lastChatPeer = state.activeChatPeer
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             topBar = {
-                if (!inChatDetail) {
-                    Column {
-                        OpenVoWiFiTopBar(
-                            connState = state.connState,
-                            statusText = state.statusText,
-                            onToggleOnline = actions::onToggleOnline
-                        )
-                        if (hasActiveCall && state.callMinimized) {
-                            MiniCallBanner(
-                                call = state.activeCall!!,
-                                onExpand = { actions.onMinimizeCall(false) }
-                            )
-                        }
-                    }
-                } else if (hasActiveCall && state.callMinimized) {
-                    MiniCallBanner(
-                        call = state.activeCall!!,
-                        onExpand = { actions.onMinimizeCall(false) }
+                Column {
+                    OpenVoWiFiTopBar(
+                        connState = state.connState,
+                        statusText = state.statusText,
+                        onToggleOnline = actions::onToggleOnline
                     )
+                    if (showMiniCallBanner) {
+                        MiniCallBanner(
+                            call = state.activeCall!!,
+                            addStatusBarPadding = false,
+                            onExpand = { actions.onMinimizeCall(false) }
+                        )
+                    }
                 }
             },
             bottomBar = {
-                if (!inChatDetail) {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        tonalElevation = 2.dp
-                    ) {
-                        NavigationBarItem(
-                            selected = state.currentTab == 0,
-                            onClick = { actions.onSelectTab(0) },
-                            icon = {
-                                BadgedBox(
-                                    badge = {
-                                        if (state.totalUnread > 0) {
-                                            Badge {
-                                                Text(if (state.totalUnread > 99) "99+" else state.totalUnread.toString())
-                                            }
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 2.dp
+                ) {
+                    NavigationBarItem(
+                        selected = state.currentTab == 0,
+                        onClick = { actions.onSelectTab(0) },
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (state.totalUnread > 0) {
+                                        Badge {
+                                            Text(if (state.totalUnread > 99) "99+" else state.totalUnread.toString())
                                         }
                                     }
-                                ) {
-                                    Icon(Icons.Rounded.Sms, contentDescription = "短信")
                                 }
-                            },
-                            label = { Text("短信") }
-                        )
-                        NavigationBarItem(
-                            selected = state.currentTab == 1,
-                            onClick = { actions.onSelectTab(1) },
-                            icon = { Icon(Icons.Rounded.Dialpad, contentDescription = "电话") },
-                            label = { Text("电话") }
-                        )
-                        NavigationBarItem(
-                            selected = state.currentTab == 2,
-                            onClick = { actions.onSelectTab(2) },
-                            icon = { Icon(Icons.Rounded.Tune, contentDescription = "配置") },
-                            label = { Text("配置") }
-                        )
-                        NavigationBarItem(
-                            selected = state.currentTab == 3,
-                            onClick = { actions.onSelectTab(3) },
-                            icon = { Icon(Icons.Rounded.Terminal, contentDescription = "日志") },
-                            label = { Text("日志") }
-                        )
-                    }
+                            ) {
+                                Icon(Icons.Rounded.Sms, contentDescription = "短信")
+                            }
+                        },
+                        label = { Text("短信") }
+                    )
+                    NavigationBarItem(
+                        selected = state.currentTab == 1,
+                        onClick = { actions.onSelectTab(1) },
+                        icon = { Icon(Icons.Rounded.Dialpad, contentDescription = "电话") },
+                        label = { Text("电话") }
+                    )
+                    NavigationBarItem(
+                        selected = state.currentTab == 2,
+                        onClick = { actions.onSelectTab(2) },
+                        icon = { Icon(Icons.Rounded.Tune, contentDescription = "配置") },
+                        label = { Text("配置") }
+                    )
+                    NavigationBarItem(
+                        selected = state.currentTab == 3,
+                        onClick = { actions.onSelectTab(3) },
+                        icon = { Icon(Icons.Rounded.Terminal, contentDescription = "日志") },
+                        label = { Text("日志") }
+                    )
                 }
             }
         ) { innerPadding ->
@@ -198,47 +201,67 @@ fun OpenVoWiFiApp(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                when (state.currentTab) {
-                    0 -> {
-                        val peer = state.activeChatPeer
-                        if (peer == null) {
-                            SmsInboxScreen(
-                                conversations = state.conversations,
-                                isOnline = state.connState == VoWiFiForegroundService.ConnState.ONLINE,
-                                onOpenChat = actions::onOpenChat,
-                                onDeleteConversation = actions::onDeleteConversation
-                            )
-                        } else {
-                            SmsChatScreen(
-                                peer = peer,
-                                messages = state.chatMessages,
-                                isOnline = state.connState == VoWiFiForegroundService.ConnState.ONLINE,
-                                onBack = actions::onCloseChat,
-                                onSendSms = { text -> actions.onSendSms(peer, text) },
-                                onCallPeer = { actions.onPlaceCall(peer) },
-                                onDeleteConversation = { actions.onDeleteConversation(peer) },
-                                onCopyText = actions::onCopyText
-                            )
-                        }
+                Crossfade(
+                    targetState = state.currentTab,
+                    animationSpec = tween(durationMillis = 180),
+                    label = "tabCrossfade"
+                ) { tab ->
+                    when (tab) {
+                        0 -> SmsInboxScreen(
+                            conversations = state.conversations,
+                            isOnline = state.connState == VoWiFiForegroundService.ConnState.ONLINE,
+                            onOpenChat = actions::onOpenChat,
+                            onDeleteConversation = actions::onDeleteConversation
+                        )
+                        1 -> DialerScreen(
+                            isOnline = state.connState == VoWiFiForegroundService.ConnState.ONLINE,
+                            hasMicPermission = state.hasMicPermission,
+                            onRequestMicPermission = actions::onRequestMicPermission,
+                            onPlaceCall = actions::onPlaceCall
+                        )
+                        2 -> ConfigScreen(
+                            state = state,
+                            onUpdateConfig = actions::onUpdateConfig,
+                            onReadCard = actions::onReadCard,
+                            onTestEpdg = actions::onTestEpdg,
+                            onRunSimProbe = actions::onRunSimProbe,
+                            onRequestNotifPermission = actions::onRequestNotifPermission
+                        )
+                        3 -> LogScreen(
+                            lines = state.logLines,
+                            onClear = actions::onClearLogs,
+                            onCopyAll = { actions.onCopyText("调试日志", state.logLines.joinToString("\n")) }
+                        )
                     }
-                    1 -> DialerScreen(
+                }
+            }
+        }
+
+        // 短信聊天页独立全屏滑入层：不与主 Scaffold 叠加状态栏高度，返回时底层收件箱不跳动
+        AnimatedVisibility(
+            visible = inChatDetail,
+            enter = slideInHorizontally(tween(240)) { it } + fadeIn(tween(180)),
+            exit = slideOutHorizontally(tween(220)) { it } + fadeOut(tween(160))
+        ) {
+            lastChatPeer?.let { peer ->
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (showMiniCallBanner) {
+                        MiniCallBanner(
+                            call = state.activeCall!!,
+                            addStatusBarPadding = true,
+                            onExpand = { actions.onMinimizeCall(false) }
+                        )
+                    }
+                    SmsChatScreen(
+                        peer = peer,
+                        messages = state.chatMessages,
                         isOnline = state.connState == VoWiFiForegroundService.ConnState.ONLINE,
-                        hasMicPermission = state.hasMicPermission,
-                        onRequestMicPermission = actions::onRequestMicPermission,
-                        onPlaceCall = actions::onPlaceCall
-                    )
-                    2 -> ConfigScreen(
-                        state = state,
-                        onUpdateConfig = actions::onUpdateConfig,
-                        onReadCard = actions::onReadCard,
-                        onTestEpdg = actions::onTestEpdg,
-                        onRunSimProbe = actions::onRunSimProbe,
-                        onRequestNotifPermission = actions::onRequestNotifPermission
-                    )
-                    3 -> LogScreen(
-                        lines = state.logLines,
-                        onClear = actions::onClearLogs,
-                        onCopyAll = { actions.onCopyText("调试日志", state.logLines.joinToString("\n")) }
+                        consumeStatusBarInset = !showMiniCallBanner,
+                        onBack = actions::onCloseChat,
+                        onSendSms = { text -> actions.onSendSms(peer, text) },
+                        onCallPeer = { actions.onPlaceCall(peer) },
+                        onDeleteConversation = { actions.onDeleteConversation(peer) },
+                        onCopyText = actions::onCopyText
                     )
                 }
             }
@@ -358,6 +381,7 @@ private fun OpenVoWiFiTopBar(
 @Composable
 private fun MiniCallBanner(
     call: ImsSipClient.ActiveCallInfo,
+    addStatusBarPadding: Boolean,
     onExpand: () -> Unit
 ) {
     var elapsedSec by remember(call.callId, call.startedAtMs) { mutableLongStateOf(0L) }
@@ -385,6 +409,7 @@ private fun MiniCallBanner(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .then(if (addStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
                 .padding(horizontal = 16.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
