@@ -188,6 +188,10 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             runFullProbe()
         }
 
+        override fun onTestEnvelope(plmn: String) {
+            runTestEnvelope(plmn)
+        }
+
         override fun onRequestNotifPermission() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -467,6 +471,44 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         Thread {
             try {
                 SimProbeEngine(applicationContext).runAllProbes(VoWiFiForegroundService::appendGlobalLog)
+            } catch (e: Throwable) {
+                VoWiFiForegroundService.appendGlobalLog("[异常] ${e.javaClass.name}: ${e.message}")
+            }
+        }.start()
+    }
+
+    private fun runTestEnvelope(plmn: String) {
+        if (VoWiFiForegroundService.currentState != VoWiFiForegroundService.ConnState.OFFLINE) {
+            Toast.makeText(this, "请先断开在线服务再测试 ENVELOPE", Toast.LENGTH_SHORT).show()
+            return
+        }
+        VoWiFiForegroundService.clearLogs()
+        uiState = uiState.copy(currentTab = 3, logLines = emptyList())
+        Thread {
+            try {
+                OmapiUsimClient(applicationContext).use { usim ->
+                    if (!usim.connect(log = VoWiFiForegroundService::appendGlobalLog)) return@Thread
+                    usim.testSendLocationEnvelope(plmn, VoWiFiForegroundService::appendGlobalLog)
+                    val profile = usim.readProfileInfo { }
+                    if (profile != null) {
+                        val masked = if (profile.imsi.length > 8) "${profile.imsi.take(6)}******${profile.imsi.takeLast(3)}" else profile.imsi
+                        val summary = buildString {
+                            append("Reader     : ${profile.readerName}\n")
+                            append("MCC / MNC  : ${profile.mcc}-${profile.mnc} (MNC3=${profile.mnc3})\n")
+                            append("IMSI       : $masked\n")
+                            append("默认 ePDG  : ${profile.defaultEpdgFqdn}\n")
+                            append("IMS Domain : ${profile.imsDomain} (ISIM=${profile.hasIsim})\n")
+                            append("卡内 SMSC  : ${profile.smscNumber ?: "(未读到，收信时自动学习)"}")
+                        }
+                        runOnUiThread {
+                            uiState = uiState.copy(
+                                cardInfoText = summary,
+                                defaultEpdgHint = profile.defaultEpdgFqdn,
+                                learnedSmsc = profile.smscNumber ?: uiState.learnedSmsc
+                            )
+                        }
+                    }
+                }
             } catch (e: Throwable) {
                 VoWiFiForegroundService.appendGlobalLog("[异常] ${e.javaClass.name}: ${e.message}")
             }

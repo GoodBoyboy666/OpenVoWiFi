@@ -51,12 +51,14 @@ fun ConfigScreen(
     onReadCard: () -> Unit,
     onTestEpdg: () -> Unit,
     onRunSimProbe: () -> Unit,
+    onTestEnvelope: (String) -> Unit,
     onRequestNotifPermission: () -> Unit
 ) {
     var epdg by remember { mutableStateOf(state.config.epdgOverride) }
     var apn by remember { mutableStateOf(state.config.apn) }
     var nai by remember { mutableStateOf(state.config.naiOverride) }
     var smsc by remember { mutableStateOf(state.config.smscOverride) }
+    var envelopePlmn by remember { mutableStateOf("23487") }
 
     Column(
         modifier = Modifier
@@ -215,6 +217,33 @@ fun ConfigScreen(
                     Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
                     Text("SIM 诊断", fontSize = 12.5.sp)
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = "多 IMSI 归属地触发：飞行模式下向卡片模拟上报归属地 PLMN（STK ENVELOPE），用于将多 IMSI 卡从漫游槽位切换回本土主 IMSI。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                lineHeight = 17.sp
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = envelopePlmn,
+                    onValueChange = { envelopePlmn = it.filter { ch -> ch.isDigit() }.take(6) },
+                    label = { Text("归属地 PLMN") },
+                    placeholder = { Text("如 23487 / 23415") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = { onTestEnvelope(envelopePlmn) }
+                ) {
+                    Text("发送 ENVELOPE", fontSize = 12.sp)
                 }
             }
         }

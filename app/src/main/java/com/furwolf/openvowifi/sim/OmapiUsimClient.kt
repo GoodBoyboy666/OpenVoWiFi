@@ -189,6 +189,14 @@ class OmapiUsimClient(private val context: Context) : Closeable {
             log("✅ 从 EF_SMSP (6F42) 读取到 SMSC: $smsc")
         }
 
+        // 尝试从 USIM EF_MSISDN (6F40) 读取本机号码（若卡内预置）
+        val msisdn = readMsisdnFromEfMsisdn(ch)
+        if (!msisdn.isNullOrBlank()) {
+            log("✅ 从 EF_MSISDN (6F40) 读取到本机号码: $msisdn")
+        } else {
+            log("ℹ️ EF_MSISDN (6F40) 未预置本机号码")
+        }
+
         // 若存在 ISIM，读取 EF_IMPI (6F02)、EF_DOMAIN (6F03)、EF_IMPU (6F04)
         var isimImpi: String? = null
         var isimDomain: String? = null
@@ -239,6 +247,160 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         }
         val uCh = usimChannel ?: return AkaAuthResult.Error("N/A", "", "USIM 通道未打开")
         return executeAuthenticate(uCh, "USIM", rand, autn, log)
+    }
+
+    /**
+     * 通过 OMAPI 向 SIM 发送标准 ETSI TS 102 223 ENVELOPE (Event Download: Location Status)
+     * 用于在飞行模式下向 Multi-IMSI 卡片模拟上报归属地基站 PLMN，触发切回本土主 IMSI（如 20404 -> 23487）。
+     */
+    @Synchronized
+    fun testSendLocationEnvelope(plmnDigits: String, log: (String) -> Unit) {
+        val clean = plmnDigits.filter { it.isDigit() }
+        if (clean.length !in 5..6) {
+            log("❌ PLMN 格式无效: '$plmnDigits'（请输入 5 或 6 位数字，例如 23487 或 23415）")
+            return
+        }
+        val mcc = clean.substring(0, 3)
+        val mnc = clean.substring(3)
+        val plmnBytes = encodePlmnBcd(mcc, mnc)
+
+        log("========================================")
+        log("📡 发送 STK ENVELOPE (Location Status)")
+        log("目标 PLMN : $mcc-$mnc (BCD=${HexUtils.bytesToHex(plmnBytes)})")
+        log("========================================")
+
+        val ch = usimChannel ?: run {
+            log("❌ USIM 通道未打开")
+            return
+        }
+
+        // 1. 发送前先读取当前 EF_IMSI 与 EF_LOCI
+        val beforeImsi = selectAndReadBinary(ch, byteArrayOf(0x6F, 0x07), 9, log)?.let { decodeImsi(it) }
+        log("发送前 EF_IMSI : ${beforeImsi?.let { maskImsiForLog(it) } ?: "(读取失败)"}")
+        val lociRaw = selectAndReadBinary(ch, byteArrayOf(0x6F, 0x7E), 11, log)
+        if (lociRaw != null && lociRaw.size >= 11) {
+            val lociPlmn = decodePlmnBcd(lociRaw, 4)
+            val updStatus = lociRaw[10].toInt() and 0xFF
+            log("发送前 EF_LOCI : ${HexUtils.bytesToHex(lociRaw)} (PLMN=$lociPlmn, status=$updStatus)")
+        } else {
+            log("发送前 EF_LOCI : (未读到或不支持)")
+        }
+
+        // 2. 构造标准 ETSI TS 102 223 ENVELOPE (Event Download: Location Status = Normal Service)
+        val envelopeApdu = byteArrayOf(
+            0x80.toByte(), 0xC2.toByte(), 0x00, 0x00, 0x13,
+            0xD6.toByte(), 0x11,
+            0x99.toByte(), 0x01, 0x03,             // Event list: Location status (0x03)
+            0x82.toByte(), 0x02, 0x82.toByte(), 0x81.toByte(), // Device IDs: ME -> UICC
+            0x9B.toByte(), 0x01, 0x00,             // Location status: Normal service (0x00)
+            0x93.toByte(), 0x05,                   // Location info: PLMN(3B) + LAC(2B)
+            plmnBytes[0], plmnBytes[1], plmnBytes[2],
+            0x00, 0x01
+        )
+        log("构造 ENVELOPE APDU (${envelopeApdu.size}B): ${HexUtils.bytesToHex(envelopeApdu)}")
+
+        // 3. 尝试方式 A：通过 Basic Channel (Channel 0) 发送（规范要求）
+        val sess = session
+        if (sess != null) {
+            log("\n>>> [尝试 A] openBasicChannel(null) -> Channel 0 发送 ENVELOPE...")
+            var basicCh: Channel? = null
+            try {
+                basicCh = sess.openBasicChannel(null)
+                if (basicCh == null) {
+                    log("⚠️ openBasicChannel 返回 null（当前系统/ROM 未对第三方应用开放 Channel 0）")
+                } else {
+                    log("✅ 成功打开 Basic Channel (Channel 0)！")
+                    val resp = basicCh.transmit(envelopeApdu)
+                    val sw = HexUtils.getStatusWord(resp)
+                    log("<<< Basic Channel 响应: SW=$sw, raw=${HexUtils.bytesToHex(resp)}")
+                    tryFetchIfProactive(basicCh, sw, "Basic Channel", log)
+                }
+            } catch (e: SecurityException) {
+                log("⚠️ Basic Channel 被 OMAPI 拦截 (SecurityException): ${e.message}")
+            } catch (e: Throwable) {
+                log("⚠️ Basic Channel 异常 (${e.javaClass.simpleName}): ${e.message}")
+            } finally {
+                try { basicCh?.close() } catch (_: Throwable) {}
+            }
+        }
+
+        // 4. 尝试方式 B：通过已打开的 USIM 逻辑通道发送（OMAPI 自动映射 CLA 通道号）
+        log("\n>>> [尝试 B] 通过 USIM 逻辑通道发送 ENVELOPE...")
+        try {
+            val resp = ch.transmit(envelopeApdu)
+            val sw = HexUtils.getStatusWord(resp)
+            log("<<< 逻辑通道响应: SW=$sw, raw=${HexUtils.bytesToHex(resp)}")
+            tryFetchIfProactive(ch, sw, "逻辑通道", log)
+        } catch (e: SecurityException) {
+            log("⚠️ 逻辑通道发送 ENVELOPE 被 OMAPI 拦截 (SecurityException): ${e.message}")
+        } catch (e: Throwable) {
+            log("⚠️ 逻辑通道发送 ENVELOPE 异常 (${e.javaClass.simpleName}): ${e.message}")
+        }
+
+        // 5. 发送后复查 EF_IMSI 与 EF_SMSP 是否变化
+        log("\n>>> [复查] 重新读取 EF_IMSI 与 EF_SMSP...")
+        val afterImsi = selectAndReadBinary(ch, byteArrayOf(0x6F, 0x07), 9, log)?.let { decodeImsi(it) }
+        val afterSmsc = readSmscFromEfSmsp(ch)
+        log("发送后 EF_IMSI : ${afterImsi?.let { maskImsiForLog(it) } ?: "(读取失败)"}")
+        log("发送后 EF_SMSP : ${afterSmsc ?: "(未读到)"}")
+        if (beforeImsi != null && afterImsi != null && beforeImsi != afterImsi) {
+            log("🎉 检测到活动 IMSI 已发生变化！")
+        } else {
+            log("ℹ️ 活动 IMSI 暂未立即变化（若 SW=91XX 可在飞行模式下重启/切换 Profile 复查）")
+        }
+    }
+
+    private fun tryFetchIfProactive(ch: Channel, sw: String, tag: String, log: (String) -> Unit) {
+        if (sw.length == 4 && sw.startsWith("91", ignoreCase = true)) {
+            val fetchLen = sw.substring(2, 4).toIntOrNull(16) ?: return
+            log("✨ $tag 返回 $sw（SIM 卡挂起了 ${fetchLen}B STK 主动式指令），尝试 FETCH...")
+            try {
+                val fetchApdu = byteArrayOf(0x80.toByte(), 0x12, 0x00, 0x00, fetchLen.toByte())
+                val fetchResp = ch.transmit(fetchApdu)
+                val fetchSw = HexUtils.getStatusWord(fetchResp)
+                log("<<< FETCH 响应: SW=$fetchSw, raw=${HexUtils.bytesToHex(fetchResp)}")
+            } catch (e: Throwable) {
+                log("⚠️ FETCH 异常 (${e.javaClass.simpleName}): ${e.message}")
+            }
+        }
+    }
+
+    private fun encodePlmnBcd(mcc: String, mnc: String): ByteArray {
+        val mcc0 = mcc[0] - '0'
+        val mcc1 = mcc[1] - '0'
+        val mcc2 = mcc[2] - '0'
+        val mnc0 = mnc[0] - '0'
+        val mnc1 = mnc[1] - '0'
+        val mnc2 = if (mnc.length >= 3) (mnc[2] - '0') else 0x0F
+        return byteArrayOf(
+            ((mcc1 shl 4) or mcc0).toByte(),
+            ((mnc2 shl 4) or mcc2).toByte(),
+            ((mnc1 shl 4) or mnc0).toByte()
+        )
+    }
+
+    private fun decodePlmnBcd(data: ByteArray, offset: Int): String {
+        if (offset + 3 > data.size) return "?"
+        val b0 = data[offset].toInt() and 0xFF
+        val b1 = data[offset + 1].toInt() and 0xFF
+        val b2 = data[offset + 2].toInt() and 0xFF
+        if (b0 == 0xFF && b1 == 0xFF && b2 == 0xFF) return "(空/未驻网)"
+        val mcc1 = b0 and 0x0F
+        val mcc2 = (b0 ushr 4) and 0x0F
+        val mcc3 = b1 and 0x0F
+        val mnc3 = (b1 ushr 4) and 0x0F
+        val mnc1 = b2 and 0x0F
+        val mnc2 = (b2 ushr 4) and 0x0F
+        return if (mnc3 == 0x0F) {
+            "$mcc1$mcc2$mcc3-$mnc1$mnc2"
+        } else {
+            "$mcc1$mcc2$mcc3-$mnc1$mnc2$mnc3"
+        }
+    }
+
+    private fun maskImsiForLog(imsi: String): String {
+        if (imsi.length < 9) return imsi
+        return "${imsi.take(6)}******${imsi.takeLast(3)}"
     }
 
     private fun executeAuthenticate(
@@ -343,6 +505,27 @@ class OmapiUsimClient(private val context: Context) : Closeable {
             if (scLen < 2 || scLen > 11 || scStart + 1 + scLen > rec.size) return null
             val tonNpi = rec[scStart + 1].toInt() and 0xFF
             val digits = decodeSwappedBcd(rec, scStart + 2, scLen - 1)
+            if (digits.isEmpty()) return null
+            if ((tonNpi and 0x70) == 0x10) "+$digits" else digits
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * 从 USIM EF_MSISDN (6F40) 记录 1 解析本机号码 (3GPP TS 31.102 4.2.26)
+     */
+    private fun readMsisdnFromEfMsisdn(ch: Channel): String? {
+        return try {
+            if (!selectFile(ch, byteArrayOf(0x6F, 0x40))) return null
+            val rec = readRecord(ch, 1) ?: return null
+            // EF_MSISDN 末尾固定 14 字节：Len(1) + TON/NPI(1) + BCD(10) + CCP2(1) + Ext5(1)
+            if (rec.size < 14) return null
+            val base = rec.size - 14
+            val bcdLen = rec[base].toInt() and 0xFF
+            if (bcdLen < 2 || bcdLen > 11 || base + 1 + bcdLen > rec.size) return null
+            val tonNpi = rec[base + 1].toInt() and 0xFF
+            val digits = decodeSwappedBcd(rec, base + 2, bcdLen - 1)
             if (digits.isEmpty()) return null
             if ((tonNpi and 0x70) == 0x10) "+$digits" else digits
         } catch (_: Throwable) {

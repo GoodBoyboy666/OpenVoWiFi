@@ -383,7 +383,17 @@ class ImsSipClient(
 
                 else -> {
                     log("❌ REGISTER 返回错误状态: ${resp.startLine}")
-                    log("    Warning=${resp.header("Warning")}, Reason=${resp.header("Reason")}, Supported=${resp.header("Supported")}")
+                    log("    --- 完整响应头 ---")
+                    for ((k, vals) in resp.headers) {
+                        for (v in vals) {
+                            log("    $k: ${maskImsiInText(v)}")
+                        }
+                    }
+                    if (resp.body.isNotEmpty()) {
+                        val bodyText = String(resp.body, Charsets.UTF_8).trim()
+                        log("    --- 响应正文 (${resp.body.size}B) ---")
+                        log("    ${maskImsiInText(bodyText)}")
+                    }
                     return false
                 }
             }
@@ -1587,6 +1597,13 @@ class ImsSipClient(
         val at = id.indexOf('@')
         if (at <= 8) return id
         return "${id.take(6)}******${id.substring(at - 3, at)}${id.substring(at)}"
+    }
+
+    private fun maskImsiInText(text: String): String {
+        val imsi = profile.imsi
+        if (imsi.length < 9 || !text.contains(imsi)) return text
+        val masked = "${imsi.take(6)}******${imsi.takeLast(3)}"
+        return text.replace(imsi, masked)
     }
 
     override fun close() {

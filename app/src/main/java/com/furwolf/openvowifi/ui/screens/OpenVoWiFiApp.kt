@@ -112,6 +112,7 @@ interface OpenVoWiFiActions {
     fun onReadCard()
     fun onTestEpdg()
     fun onRunSimProbe()
+    fun onTestEnvelope(plmn: String)
     fun onRequestNotifPermission()
     fun onRequestMicPermission()
     fun onClearLogs()
@@ -225,6 +226,7 @@ fun OpenVoWiFiApp(
                             onReadCard = actions::onReadCard,
                             onTestEpdg = actions::onTestEpdg,
                             onRunSimProbe = actions::onRunSimProbe,
+                            onTestEnvelope = actions::onTestEnvelope,
                             onRequestNotifPermission = actions::onRequestNotifPermission
                         )
                         3 -> LogScreen(
