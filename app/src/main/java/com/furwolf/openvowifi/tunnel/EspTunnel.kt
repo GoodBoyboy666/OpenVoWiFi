@@ -626,15 +626,17 @@ class EspTunnel(
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keys.encrI, "AES"), IvParameterSpec(iv))
             val ct = cipher.doFinal(plain)
 
-            val icvLen = IkeCrypto.integIcvLength(suite.integId)
+            val icvLen = if (suite.integId == 0) 0 else IkeCrypto.integIcvLength(suite.integId)
             val bodyLen = 8 + 16 + ct.size
             val out = ByteArray(bodyLen + icvLen)
             System.arraycopy(header, 0, out, 0, 8)
             System.arraycopy(iv, 0, out, 8, 16)
             System.arraycopy(ct, 0, out, 24, ct.size)
 
-            val icv = IkeCrypto.computeIntegrityIcv(suite.integId, keys.integI, out.copyOfRange(0, bodyLen))
-            System.arraycopy(icv, 0, out, bodyLen, icvLen)
+            if (icvLen > 0) {
+                val icv = IkeCrypto.computeIntegrityIcv(suite.integId, keys.integI, out.copyOfRange(0, bodyLen))
+                System.arraycopy(icv, 0, out, bodyLen, icvLen)
+            }
             out
         }
     }
@@ -658,12 +660,14 @@ class EspTunnel(
             cipher.updateAAD(header)
             cipher.doFinal(esp.copyOfRange(16, esp.size))
         } else {
-            val icvLen = IkeCrypto.integIcvLength(suite.integId)
+            val icvLen = if (suite.integId == 0) 0 else IkeCrypto.integIcvLength(suite.integId)
             val bodyLen = esp.size - icvLen
             if (bodyLen <= 24) throw IllegalArgumentException("ESP CBC 包过短")
-            val expectedIcv = esp.copyOfRange(bodyLen, esp.size)
-            val computedIcv = IkeCrypto.computeIntegrityIcv(suite.integId, keys.integR, esp.copyOfRange(0, bodyLen))
-            if (!computedIcv.contentEquals(expectedIcv)) throw SecurityException("外层 ESP ICV 校验失败")
+            if (icvLen > 0) {
+                val expectedIcv = esp.copyOfRange(bodyLen, esp.size)
+                val computedIcv = IkeCrypto.computeIntegrityIcv(suite.integId, keys.integR, esp.copyOfRange(0, bodyLen))
+                if (!computedIcv.contentEquals(expectedIcv)) throw SecurityException("外层 ESP ICV 校验失败")
+            }
 
             val iv = esp.copyOfRange(8, 24)
             val ct = esp.copyOfRange(24, bodyLen)

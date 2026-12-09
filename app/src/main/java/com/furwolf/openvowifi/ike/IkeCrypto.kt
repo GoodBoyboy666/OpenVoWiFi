@@ -73,7 +73,7 @@ object IkeCrypto {
                 else -> "PRF($prfId)"
             }
             val integName = when (integId) {
-                0 -> "AEAD"
+                0 -> if (isAead) "AEAD" else "NONE"
                 INTEG_AUTH_HMAC_SHA1_96 -> "HMAC-SHA1-96"
                 INTEG_AUTH_HMAC_SHA2_256_128 -> "HMAC-SHA256-128"
                 INTEG_AUTH_HMAC_SHA2_384_192 -> "HMAC-SHA384-192"
@@ -110,7 +110,7 @@ object IkeCrypto {
                 else -> "ESP-ENCR($encrId,$encrKeyBits)"
             }
             val integName = when (integId) {
-                0 -> "AEAD"
+                0 -> if (isAead) "AEAD" else "NONE"
                 INTEG_AUTH_HMAC_SHA1_96 -> "HMAC-SHA1-96"
                 INTEG_AUTH_HMAC_SHA2_256_128 -> "HMAC-SHA256-128"
                 INTEG_AUTH_HMAC_SHA2_384_192 -> "HMAC-SHA384-192"

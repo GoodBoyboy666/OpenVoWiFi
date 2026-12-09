@@ -60,6 +60,7 @@ class IkeV2EpdgClient {
         private const val N_NAT_DETECTION_DESTINATION_IP = 16389
         private const val N_COOKIE = 16390
         private const val N_MOBIKE_SUPPORTED = 16396
+        private const val N_EAP_ONLY_AUTHENTICATION = 16417
         private const val N_IKEV2_FRAGMENTATION_SUPPORTED = 16430
         private const val N_SIGNATURE_HASH_ALGORITHMS = 16431
 
@@ -107,6 +108,18 @@ class IkeV2EpdgClient {
 
     private data class Payload(val type: Int, val body: ByteArray)
 
+    private data class AuthAttemptConfig(
+        val label: String,
+        val nai: String,
+        val idr: String,
+        val eapOnlyNotify: Boolean
+    )
+
+    private data class AttemptOutcome(
+        val result: EpdgResult,
+        val rejectedAtAuth1: Boolean = false
+    )
+
     fun connectAndAcquireImsConfig(
         usimClient: OmapiUsimClient,
         profile: SimProfileInfo,
@@ -118,12 +131,12 @@ class IkeV2EpdgClient {
     ): EpdgResult {
         val epdgHost = epdgHostOverride.trim().ifEmpty { profile.defaultEpdgFqdn }
         val apnClean = apn.trim().ifEmpty { "ims" }
-        var identity = naiOverride.trim().ifEmpty { profile.defaultEapAkaNai }
+        val customNai = naiOverride.trim()
+        val initialNai = customNai.ifEmpty { profile.defaultEapAkaNai }
 
-        val maskedIdentity = maskNaiForLog(identity)
         log("目标 ePDG 域名/IP : $epdgHost")
         log("目标 APN (IDr)    : $apnClean")
-        log("初始 NAI (IDi)    : $maskedIdentity")
+        log("初始 NAI (IDi)    : ${maskNaiForLog(initialNai)}")
 
         // 1. DNS 解析
         val remoteAddr: InetAddress = try {
@@ -138,6 +151,67 @@ class IkeV2EpdgClient {
         }
         log("选用 ePDG 地址    : ${remoteAddr.hostAddress}")
 
+        val wlanDomain = "wlan.mnc${profile.mnc3}.mcc${profile.mcc}.3gppnetwork.org"
+        val apnOiGprs = "$apnClean.mnc${profile.mnc3}.mcc${profile.mcc}.gprs"
+        val candidates = mutableListOf<AuthAttemptConfig>()
+        if (customNai.isNotEmpty()) {
+            candidates.add(AuthAttemptConfig("自定义 NAI", customNai, apnClean, eapOnlyNotify = false))
+            candidates.add(AuthAttemptConfig("自定义 NAI + EAP_ONLY(16417)", customNai, apnClean, eapOnlyNotify = true))
+        } else {
+            candidates.add(AuthAttemptConfig("默认 0@nai.epc", profile.defaultEapAkaNai, apnClean, eapOnlyNotify = false))
+            candidates.add(AuthAttemptConfig("0@nai.epc + EAP_ONLY(16417)", profile.defaultEapAkaNai, apnClean, eapOnlyNotify = true))
+            candidates.add(AuthAttemptConfig("0@wlan (经典 WLAN NAI)", "0${profile.imsi}@$wlanDomain", apnClean, eapOnlyNotify = false))
+            candidates.add(AuthAttemptConfig("0@wlan + EAP_ONLY(16417)", "0${profile.imsi}@$wlanDomain", apnClean, eapOnlyNotify = true))
+            candidates.add(AuthAttemptConfig("6@nai.epc (EAP-AKA')", profile.defaultEapAkaPrimeNai, apnClean, eapOnlyNotify = false))
+            candidates.add(AuthAttemptConfig("6@wlan (WLAN EAP-AKA')", "6${profile.imsi}@$wlanDomain", apnClean, eapOnlyNotify = false))
+            if (!apnClean.contains(".")) {
+                candidates.add(AuthAttemptConfig("完整 APN OI ($apnOiGprs)", profile.defaultEapAkaNai, apnOiGprs, eapOnlyNotify = false))
+            }
+        }
+
+        var lastResult = EpdgResult(false, failureReason = "IKEv2 建链失败")
+        for ((idx, cfg) in candidates.withIndex()) {
+            if (idx > 0) {
+                log("\n========================================")
+                log("↻ [自动回退 #${idx + 1}/${candidates.size}] 尝试方案: ${cfg.label}")
+                log("    IDi = ${maskNaiForLog(cfg.nai)}")
+                log("    IDr = ${cfg.idr}, EAP_ONLY=${cfg.eapOnlyNotify}")
+                log("========================================")
+            }
+            val outcome = connectOnce(
+                usimClient = usimClient,
+                remoteAddr = remoteAddr,
+                initialIdentity = cfg.nai,
+                idrValue = cfg.idr,
+                eapOnlyNotify = cfg.eapOnlyNotify,
+                allowPrimePrefixUpgrade = customNai.isEmpty(),
+                keepAlive = keepAlive,
+                log = log
+            )
+            lastResult = outcome.result
+            if (outcome.result.success || !outcome.rejectedAtAuth1) {
+                return outcome.result
+            }
+        }
+
+        if (candidates.size > 1) {
+            log("\n❌ 已尝试全部 ${candidates.size} 组 NAI / IDr / EAP_ONLY 组合，均在 IKE_AUTH #1 返回 AUTHENTICATION_FAILED (24)")
+            log("ℹ️ 这通常说明运营商后端 AAA/HSS 尚未激活该卡（如 pending activation）或未开通 VoWiFi 权限")
+        }
+        return lastResult
+    }
+
+    private fun connectOnce(
+        usimClient: OmapiUsimClient,
+        remoteAddr: InetAddress,
+        initialIdentity: String,
+        idrValue: String,
+        eapOnlyNotify: Boolean,
+        allowPrimePrefixUpgrade: Boolean,
+        keepAlive: Boolean,
+        log: (String) -> Unit
+    ): AttemptOutcome {
+        var identity = initialIdentity
         val socket = DatagramSocket()
         socket.soTimeout = 7000
         var keepSocketOpen = false
@@ -165,7 +239,7 @@ class IkeV2EpdgClient {
             while (true) {
                 initAttempt++
                 if (initAttempt > 4) {
-                    return EpdgResult(false, failureReason = "IKE_SA_INIT 重试次数超限")
+                    return AttemptOutcome(EpdgResult(false, failureReason = "IKE_SA_INIT 重试次数超限"))
                 }
 
                 dhPair = IkeCrypto.generateDhKeyPair(currentDhGroup)
@@ -218,10 +292,10 @@ class IkeV2EpdgClient {
 
                 log("\n>>> [Step 1] 发送 IKE_SA_INIT -> ${remoteAddr.hostAddress}:500 (DH=$currentDhGroup, ${realMessage1.size}B)")
                 val respRaw = sendAndReceive(socket, remoteAddr, 500, false, realMessage1, log)
-                    ?: return EpdgResult(false, failureReason = "IKE_SA_INIT 超时无响应（请检查运营商是否屏蔽当前IP/网络是否放行UDP 500）")
+                    ?: return AttemptOutcome(EpdgResult(false, failureReason = "IKE_SA_INIT 超时无响应（请检查运营商是否屏蔽当前IP/网络是否放行UDP 500）"))
 
                 if (respRaw.size < 28) {
-                    return EpdgResult(false, failureReason = "IKE_SA_INIT 响应长度异常: ${respRaw.size}")
+                    return AttemptOutcome(EpdgResult(false, failureReason = "IKE_SA_INIT 响应长度异常: ${respRaw.size}"))
                 }
 
                 spiR = respRaw.copyOfRange(8, 16)
@@ -253,7 +327,7 @@ class IkeV2EpdgClient {
                 if (fatalNotify != null && initRespPayloads.none { it.type == PL_SA }) {
                     val reason = "IKE_SA_INIT 被拒绝: ${notifyName(fatalNotify.type)} (${fatalNotify.type})"
                     log("❌ $reason")
-                    return EpdgResult(false, failureReason = reason)
+                    return AttemptOutcome(EpdgResult(false, failureReason = reason))
                 }
 
                 // 判断是否检测到 NAT（如果本地是公网且两个 NAT hash 均匹配，可留 500；否则统一浮动到 4500）
@@ -269,11 +343,11 @@ class IkeV2EpdgClient {
 
             // 解析 SAr1, KEr, Nr 并派生密钥
             val sar1 = initRespPayloads.firstOrNull { it.type == PL_SA }
-                ?: return EpdgResult(false, failureReason = "IKE_SA_INIT 响应缺少 SA 载荷")
+                ?: return AttemptOutcome(EpdgResult(false, failureReason = "IKE_SA_INIT 响应缺少 SA 载荷"))
             val ker = initRespPayloads.firstOrNull { it.type == PL_KE }
-                ?: return EpdgResult(false, failureReason = "IKE_SA_INIT 响应缺少 KE 载荷")
+                ?: return AttemptOutcome(EpdgResult(false, failureReason = "IKE_SA_INIT 响应缺少 KE 载荷"))
             val nr = initRespPayloads.firstOrNull { it.type == PL_NONCE }?.body
-                ?: return EpdgResult(false, failureReason = "IKE_SA_INIT 响应缺少 Nonce 载荷")
+                ?: return AttemptOutcome(EpdgResult(false, failureReason = "IKE_SA_INIT 响应缺少 Nonce 载荷"))
 
             val suite = parseChosenIkeProposal(sar1.body)
             log("✅ 协商 IKE 算法套件: $suite")
@@ -289,9 +363,9 @@ class IkeV2EpdgClient {
             val targetPort = if (usePort4500) 4500 else 500
             val childSpiI = ByteArray(4).also { IkeCrypto.random.nextBytes(it) }
             val idiBody = buildIdBody(3, identity.toByteArray(Charsets.US_ASCII)) // ID_RFC822_ADDR
-            val idrBody = buildIdBody(2, apnClean.toByteArray(Charsets.US_ASCII)) // ID_FQDN
+            val idrBody = buildIdBody(2, idrValue.toByteArray(Charsets.US_ASCII)) // ID_FQDN
 
-            val auth1Inner = listOf(
+            val auth1Inner = mutableListOf(
                 Payload(PL_IDI, idiBody),
                 Payload(PL_IDR, idrBody),
                 Payload(PL_CP, buildCpRequestBody()),
@@ -301,13 +375,16 @@ class IkeV2EpdgClient {
                 Payload(PL_NOTIFY, buildNotifyBody(0, ByteArray(0), N_INITIAL_CONTACT, ByteArray(0))),
                 Payload(PL_NOTIFY, buildNotifyBody(0, ByteArray(0), N_MOBIKE_SUPPORTED, ByteArray(0)))
             )
+            if (eapOnlyNotify) {
+                auth1Inner.add(Payload(PL_NOTIFY, buildNotifyBody(0, ByteArray(0), N_EAP_ONLY_AUTHENTICATION, ByteArray(0))))
+            }
 
             var msgId = 1
             log("\n>>> [Step 2] 发送 IKE_AUTH #$msgId (启动 EAP 认证 + 请求 IMS IP / P-CSCF) -> :$targetPort")
             var respPayloads = sendEncryptedAndReceive(
                 socket, remoteAddr, targetPort, usePort4500,
                 ikeKeys, spiI, spiR, EXCH_IKE_AUTH, msgId, auth1Inner, log
-            ) ?: return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "IKE_AUTH #1 超时无响应")
+            ) ?: return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "IKE_AUTH #1 超时无响应"))
 
             // =================================================================
             // 4. EAP-AKA / EAP-AKA' 交互循环 -> 最终 AUTH -> 解析 CP(CFG_REPLY)
@@ -360,22 +437,24 @@ class IkeV2EpdgClient {
                             spiR = childSpiRBytes
                         )
                         keepSocketOpen = true
-                        return baseResult.copy(
-                            negotiatedChildSuite = childSuite.toString(),
-                            liveTunnel = LiveEpdgTunnel(
-                                socket = socket,
-                                remoteAddr = remoteAddr,
-                                remotePort = targetPort,
-                                useNonEspMarkerForIke = usePort4500,
-                                spiI = spiI,
-                                spiR = spiR,
-                                ikeKeys = ikeKeys,
-                                childKeys = childKeys,
-                                nextIkeMsgId = msgId + 1,
-                                internalIpv4 = baseResult.internalIpv4,
-                                internalIpv6 = baseResult.internalIpv6,
-                                pcscfIpv4 = baseResult.pcscfIpv4,
-                                pcscfIpv6 = baseResult.pcscfIpv6
+                        return AttemptOutcome(
+                            baseResult.copy(
+                                negotiatedChildSuite = childSuite.toString(),
+                                liveTunnel = LiveEpdgTunnel(
+                                    socket = socket,
+                                    remoteAddr = remoteAddr,
+                                    remotePort = targetPort,
+                                    useNonEspMarkerForIke = usePort4500,
+                                    spiI = spiI,
+                                    spiR = spiR,
+                                    ikeKeys = ikeKeys,
+                                    childKeys = childKeys,
+                                    nextIkeMsgId = msgId + 1,
+                                    internalIpv4 = baseResult.internalIpv4,
+                                    internalIpv6 = baseResult.internalIpv6,
+                                    pcscfIpv4 = baseResult.pcscfIpv4,
+                                    pcscfIpv6 = baseResult.pcscfIpv6
+                                )
                             )
                         )
                     }
@@ -391,7 +470,7 @@ class IkeV2EpdgClient {
                         )
                     } catch (_: Throwable) {
                     }
-                    return baseResult
+                    return AttemptOutcome(baseResult)
                 }
 
                 // 检查致命错误 Notify
@@ -399,15 +478,20 @@ class IkeV2EpdgClient {
                 if (errNotify != null && respPayloads.none { it.type == PL_EAP }) {
                     val reason = "ePDG 拒绝 IKE_AUTH: ${notifyName(errNotify.type)} (${errNotify.type})"
                     log("❌ $reason")
-                    return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason)
+                    return AttemptOutcome(
+                        result = EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason),
+                        rejectedAtAuth1 = (msgId == 1 && errNotify.type == N_AUTHENTICATION_FAILED)
+                    )
                 }
 
                 // 处理 EAP 载荷
                 val eapPl = respPayloads.firstOrNull { it.type == PL_EAP }
-                    ?: return EpdgResult(
-                        false,
-                        negotiatedIkeSuite = suite.toString(),
-                        failureReason = "IKE_AUTH 响应既无 EAP 也无 CP 载荷: ${respPayloads.map { payloadName(it.type) }}"
+                    ?: return AttemptOutcome(
+                        EpdgResult(
+                            false,
+                            negotiatedIkeSuite = suite.toString(),
+                            failureReason = "IKE_AUTH 响应既无 EAP 也无 CP 载荷: ${respPayloads.map { payloadName(it.type) }}"
+                        )
                     )
 
                 val eap = EapAkaCrypto.parseEap(eapPl.body)
@@ -417,12 +501,12 @@ class IkeV2EpdgClient {
                     EapAkaCrypto.EAP_CODE_FAILURE -> {
                         val reason = "运营商返回 EAP-Failure (鉴权未通过或该卡未开通 VoWiFi 业务)"
                         log("❌ $reason")
-                        return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason)
+                        return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason))
                     }
 
                     EapAkaCrypto.EAP_CODE_SUCCESS -> {
                         val validMsk = msk
-                            ?: return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "收到 EAP-Success 但尚未生成 MSK")
+                            ?: return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "收到 EAP-Success 但尚未生成 MSK"))
                         log("✅ 收到 EAP-Success！正在用 MSK 计算最终 IKE AUTH 载荷...")
 
                         // RFC 7296 Section 2.15 & 2.16:
@@ -450,7 +534,7 @@ class IkeV2EpdgClient {
                             socket, remoteAddr, targetPort, usePort4500,
                             ikeKeys, spiI, spiR, EXCH_IKE_AUTH, msgId,
                             listOf(Payload(PL_AUTH, authBody)), log
-                        ) ?: return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "最终 IKE_AUTH 超时无响应")
+                        ) ?: return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "最终 IKE_AUTH 超时无响应"))
                     }
 
                     EapAkaCrypto.EAP_CODE_REQUEST -> {
@@ -461,8 +545,8 @@ class IkeV2EpdgClient {
                             }
                             (eap.type == EapAkaCrypto.EAP_TYPE_AKA || eap.type == EapAkaCrypto.EAP_TYPE_AKA_PRIME) &&
                                 eap.subtype == EapAkaCrypto.SUBTYPE_AKA_IDENTITY -> {
-                                if (eap.type == EapAkaCrypto.EAP_TYPE_AKA_PRIME && naiOverride.isBlank()) {
-                                    identity = profile.defaultEapAkaPrimeNai
+                                if (eap.type == EapAkaCrypto.EAP_TYPE_AKA_PRIME && allowPrimePrefixUpgrade && identity.startsWith("0")) {
+                                    identity = "6" + identity.substring(1)
                                 }
                                 log("    -> 回复 AKA-Identity (${maskNaiForLog(identity)})")
                                 EapAkaCrypto.buildAkaIdentityResponse(eap.identifier, eap.type, identity)
@@ -472,7 +556,7 @@ class IkeV2EpdgClient {
                                 val rand = EapAkaCrypto.extractRand(eap)
                                 val autn = EapAkaCrypto.extractAutn(eap)
                                 if (rand == null || autn == null) {
-                                    return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "AKA-Challenge 缺少 AT_RAND 或 AT_AUTN")
+                                    return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "AKA-Challenge 缺少 AT_RAND 或 AT_AUTN"))
                                 }
                                 log("    收到真实 ${if (eap.type == 50) "EAP-AKA'" else "EAP-AKA"} 挑战:")
                                 log("      RAND = ${HexUtils.bytesToHex(rand)}")
@@ -487,7 +571,7 @@ class IkeV2EpdgClient {
                                     is AkaAuthResult.Error -> {
                                         val reason = "OMAPI USIM 鉴权失败: ${akaRes.message} (${akaRes.rawHex})"
                                         log("❌ $reason")
-                                        return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason)
+                                        return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason))
                                     }
                                     is AkaAuthResult.Success -> {
                                         val keys = if (eap.type == EapAkaCrypto.EAP_TYPE_AKA_PRIME) {
@@ -521,7 +605,7 @@ class IkeV2EpdgClient {
                             else -> {
                                 val reason = "不支持的 EAP 请求: type=${eap.type}, subtype=${eap.subtype}"
                                 log("❌ $reason")
-                                return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason)
+                                return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason))
                             }
                         }
 
@@ -531,20 +615,20 @@ class IkeV2EpdgClient {
                             socket, remoteAddr, targetPort, usePort4500,
                             ikeKeys, spiI, spiR, EXCH_IKE_AUTH, msgId,
                             listOf(Payload(PL_EAP, eapResponse)), log
-                        ) ?: return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "IKE_AUTH #$msgId 超时无响应")
+                        ) ?: return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "IKE_AUTH #$msgId 超时无响应"))
                     }
 
                     else -> {
-                        return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "未知 EAP Code: ${eap.code}")
+                        return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "未知 EAP Code: ${eap.code}"))
                     }
                 }
             }
 
-            return EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "EAP 交互轮次超限")
+            return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "EAP 交互轮次超限"))
         } catch (e: Throwable) {
             val msg = "IKEv2 过程异常: ${e.javaClass.simpleName}: ${e.message}"
             log("❌ $msg")
-            return EpdgResult(false, failureReason = msg)
+            return AttemptOutcome(EpdgResult(false, failureReason = msg))
         } finally {
             if (!keepSocketOpen) {
                 try { socket.close() } catch (_: Throwable) {}
@@ -1054,6 +1138,9 @@ class IkeV2EpdgClient {
             val (cSuite, spiRBytes) = parseChosenChildProposal(sar2Body)
             childSpiR = HexUtils.bytesToHex(spiRBytes)
             childSuiteStr = cSuite.toString()
+            if (!cSuite.isAead && cSuite.integId == 0) {
+                log("    ℹ️ 服务端 Child SA 未携带 INTEG (raw SAr2=${HexUtils.bytesToHex(sar2Body)})")
+            }
         }
 
         log("========================================")
@@ -1129,7 +1216,10 @@ class IkeV2EpdgClient {
         N_NAT_DETECTION_SOURCE_IP -> "NAT_DETECTION_SOURCE_IP"
         N_NAT_DETECTION_DESTINATION_IP -> "NAT_DETECTION_DESTINATION_IP"
         N_COOKIE -> "COOKIE"
+        16394 -> "ESP_TFC_PADDING_NOT_SUPPORTED"
+        16395 -> "NON_FIRST_FRAGMENTS_ALSO"
         N_MOBIKE_SUPPORTED -> "MOBIKE_SUPPORTED"
+        N_EAP_ONLY_AUTHENTICATION -> "EAP_ONLY_AUTHENTICATION"
         N_IKEV2_FRAGMENTATION_SUPPORTED -> "IKEV2_FRAGMENTATION_SUPPORTED"
         N_SIGNATURE_HASH_ALGORITHMS -> "SIGNATURE_HASH_ALGORITHMS"
         10500 -> "3GPP_PDN_CONNECTION_REJECTION"

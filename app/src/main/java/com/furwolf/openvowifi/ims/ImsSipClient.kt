@@ -588,7 +588,7 @@ class ImsSipClient(
                 if (sep < 0) break
 
                 val hdrText = String(bytes, 0, sep, Charsets.UTF_8)
-                val cl = Regex("""(?im)^Content-Length\s*:\s*(\d+)""").find(hdrText)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val cl = Regex("""(?im)^(?:Content-Length|l)\s*:\s*(\d+)""").find(hdrText)?.groupValues?.get(1)?.toIntOrNull() ?: 0
                 val totalLen = sep + 4 + cl
                 if (bytes.size < totalLen) break
 
@@ -626,7 +626,12 @@ class ImsSipClient(
             val branch = "z9hG4bK${UUID.randomUUID().toString().replace("-", "").take(12)}"
             val invCseq = cseqCounter.incrementAndGet()
             val myUri = associatedSipUri ?: impu
-            val targetUri = "sip:$cleanDest@$imsDomain;user=phone"
+            val targetUri = if (cleanDest.startsWith("+")) {
+                "sip:$cleanDest@$imsDomain;user=phone"
+            } else {
+                // 3GPP TS 24.229 / RFC 3966: 非 + 国际格式本地号码/短号需携带 phone-context
+                "sip:$cleanDest;phone-context=$imsDomain@$imsDomain;user=phone"
+            }
             val transportParam = if (useTcp) ";transport=tcp" else ""
             val initialRoutes = mutableListOf("<sip:$pcscfHost:$targetPort$transportParam;lr>").apply {
                 addAll(serviceRoutes)
@@ -838,7 +843,12 @@ class ImsSipClient(
             // 3xx-6xx 必须用与原始 INVITE 相同的 branch 发 ACK
             sendSipOneWay(buildAckRequest(dlg, sameBranchAsInvite = true))
             val reason = msg.startLine.removePrefix("SIP/2.0 ").trim()
-            log("❌ 呼叫未接通: $reason (Reason=${msg.header("Reason")})")
+            val allReasons = msg.allHeaders("Reason").joinToString(" | ").ifEmpty { "(无)" }
+            val warning = msg.header("Warning")
+            log("❌ 呼叫未接通: $reason (Reason=$allReasons${if (warning != null) ", Warning=$warning" else ""})")
+            if (msg.body.isNotEmpty()) {
+                log("    响应正文: ${maskImsiInText(String(msg.body, Charsets.UTF_8).trim())}")
+            }
             synchronized(callLock) {
                 if (activeDialog?.callId == dlg.callId) activeDialog = null
             }
@@ -1016,7 +1026,7 @@ class ImsSipClient(
         sb.append("To: <${dlg.remoteUri}>\r\n")
         sb.append("Call-ID: ${dlg.callId}\r\n")
         sb.append("CSeq: ${dlg.inviteCseq} INVITE\r\n")
-        sb.append("Contact: <sip:$sipUser@$localHost:$contactPort$transportParam>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"\r\n")
+        sb.append("Contact: <sip:$sipUser@$localHost:$contactPort$transportParam>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+sip.instance=\"<urn:uuid:$sipInstanceUuid>\"\r\n")
         sb.append("P-Preferred-Identity: <${dlg.localUri}>\r\n")
         sb.append("P-Preferred-Service: urn:urn-7:3gpp-service.ims.icsi.mmtel\r\n")
         sb.append("Accept-Contact: *;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"\r\n")
@@ -1131,7 +1141,7 @@ class ImsSipClient(
         }
         req.header("Call-ID")?.let { sb.append("Call-ID: $it\r\n") }
         req.header("CSeq")?.let { sb.append("CSeq: $it\r\n") }
-        sb.append("Contact: <sip:$sipUser@$localHost:$contactPort$transportParam>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"\r\n")
+        sb.append("Contact: <sip:$sipUser@$localHost:$contactPort$transportParam>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+sip.instance=\"<urn:uuid:$sipInstanceUuid>\"\r\n")
         sb.append("Allow: INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, NOTIFY, OPTIONS\r\n")
         for (h in extraHeaders) sb.append("$h\r\n")
         if (bodyBytes.isNotEmpty()) {
@@ -1461,17 +1471,31 @@ class ImsSipClient(
         val method = if (!isResponse) startLine.substringBefore(" ") else ""
 
         val headers = LinkedHashMap<String, MutableList<String>>()
+        var lastHeaderKey: String? = null
         for (i in 1 until lines.size) {
             val line = lines[i]
+            // RFC 3261 Section 7.3.1: 多行折叠头（续行以空格或制表符开头）展开拼回上一行
+            if ((line.startsWith(" ") || line.startsWith("\t")) && lastHeaderKey != null) {
+                val list = headers[lastHeaderKey]
+                if (!list.isNullOrEmpty()) {
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty()) {
+                        list[list.lastIndex] = "${list[list.lastIndex]} $trimmed"
+                    }
+                }
+                continue
+            }
             val colon = line.indexOf(':')
             if (colon <= 0) continue
             val name = line.substring(0, colon).trim()
             val value = line.substring(colon + 1).trim()
             val existingKey = headers.keys.firstOrNull { it.equals(name, ignoreCase = true) } ?: name
             headers.getOrPut(existingKey) { mutableListOf() }.add(value)
+            lastHeaderKey = existingKey
         }
 
-        val contentLen = headers.entries.firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
+        val contentLen = (headers.entries.firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
+            ?: headers.entries.firstOrNull { it.key.equals("l", ignoreCase = true) })
             ?.value?.firstOrNull()?.toIntOrNull()
         val finalBody = if (contentLen != null && contentLen in 0..bodyBytes.size) {
             bodyBytes.copyOfRange(0, contentLen)
@@ -1492,7 +1516,7 @@ class ImsSipClient(
     }
 
     private fun parseDigestParams(header: String): Map<String, String> {
-        val cleaned = header.removePrefix("Digest").trim()
+        val cleaned = header.replaceFirst(Regex("^Digest\\s+", RegexOption.IGNORE_CASE), "").trim()
         val map = LinkedHashMap<String, String>()
         val regex = Regex("""(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))""")
         for (m in regex.findAll(cleaned)) {
