@@ -1,5 +1,6 @@
 package com.furwolf.openvowifi.ui.screens
 
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
@@ -60,10 +61,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.furwolf.openvowifi.data.CallLogEntity
 import com.furwolf.openvowifi.data.ConversationSummary
 import com.furwolf.openvowifi.data.SmsMessageEntity
 import com.furwolf.openvowifi.data.VoWiFiConfig
@@ -82,6 +85,7 @@ data class OpenVoWiFiUiState(
     val conversations: List<ConversationSummary> = emptyList(),
     val chatMessages: List<SmsMessageEntity> = emptyList(),
     val totalUnread: Int = 0,
+    val callLogs: List<CallLogEntity> = emptyList(),
     val activeCall: ImsSipClient.ActiveCallInfo? = null,
     val callMinimized: Boolean = false,
     val isMuted: Boolean = false,
@@ -102,6 +106,8 @@ interface OpenVoWiFiActions {
     fun onSendSms(peer: String, text: String)
     fun onDeleteConversation(peer: String)
     fun onPlaceCall(destNumber: String)
+    fun onDeleteCallLog(id: Long)
+    fun onClearCallLogs()
     fun onAnswerCall()
     fun onHangupCall()
     fun onToggleMute()
@@ -125,6 +131,7 @@ fun OpenVoWiFiApp(
     state: OpenVoWiFiUiState,
     actions: OpenVoWiFiActions
 ) {
+    val view = LocalView.current
     val inChatDetail = state.currentTab == 0 && state.activeChatPeer != null
     val hasActiveCall = state.activeCall != null && state.activeCall.state != ImsSipClient.CallState.IDLE
     val showMiniCallBanner = hasActiveCall && state.callMinimized
@@ -160,7 +167,10 @@ fun OpenVoWiFiApp(
                 ) {
                     NavigationBarItem(
                         selected = state.currentTab == 0,
-                        onClick = { actions.onSelectTab(0) },
+                        onClick = {
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            actions.onSelectTab(0)
+                        },
                         icon = {
                             BadgedBox(
                                 badge = {
@@ -178,19 +188,28 @@ fun OpenVoWiFiApp(
                     )
                     NavigationBarItem(
                         selected = state.currentTab == 1,
-                        onClick = { actions.onSelectTab(1) },
+                        onClick = {
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            actions.onSelectTab(1)
+                        },
                         icon = { Icon(Icons.Rounded.Dialpad, contentDescription = "电话") },
                         label = { Text("电话") }
                     )
                     NavigationBarItem(
                         selected = state.currentTab == 2,
-                        onClick = { actions.onSelectTab(2) },
+                        onClick = {
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            actions.onSelectTab(2)
+                        },
                         icon = { Icon(Icons.Rounded.Tune, contentDescription = "配置") },
                         label = { Text("配置") }
                     )
                     NavigationBarItem(
                         selected = state.currentTab == 3,
-                        onClick = { actions.onSelectTab(3) },
+                        onClick = {
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            actions.onSelectTab(3)
+                        },
                         icon = { Icon(Icons.Rounded.Terminal, contentDescription = "日志") },
                         label = { Text("日志") }
                     )
@@ -217,8 +236,11 @@ fun OpenVoWiFiApp(
                         1 -> DialerScreen(
                             isOnline = state.connState == VoWiFiForegroundService.ConnState.ONLINE,
                             hasMicPermission = state.hasMicPermission,
+                            callLogs = state.callLogs,
                             onRequestMicPermission = actions::onRequestMicPermission,
-                            onPlaceCall = actions::onPlaceCall
+                            onPlaceCall = actions::onPlaceCall,
+                            onDeleteCallLog = actions::onDeleteCallLog,
+                            onClearCallLogs = actions::onClearCallLogs
                         )
                         2 -> ConfigScreen(
                             state = state,

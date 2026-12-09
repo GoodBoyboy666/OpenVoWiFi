@@ -1,5 +1,6 @@
 package com.furwolf.openvowifi.service
 
+import com.furwolf.openvowifi.data.CallLogRepository
 import com.furwolf.openvowifi.data.SmsRepository
 import com.furwolf.openvowifi.ike.IkeV2EpdgClient
 import com.furwolf.openvowifi.ims.ImsSipClient
@@ -52,6 +53,7 @@ class VoWiFiForegroundService : Service() {
         fun onStateChanged(state: ConnState, statusText: String, phoneLabel: String)
         fun onLogAppended(line: String)
         fun onSmsDataChanged()
+        fun onCallLogsChanged()
         fun onCallStateChanged(call: ImsSipClient.ActiveCallInfo?)
         fun onCallEnded(reason: String)
     }
@@ -140,6 +142,7 @@ class VoWiFiForegroundService : Service() {
     }
 
     private lateinit var repo: SmsRepository
+    private lateinit var callLogRepo: CallLogRepository
     private lateinit var notifManager: NotificationManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
@@ -164,6 +167,7 @@ class VoWiFiForegroundService : Service() {
         super.onCreate()
         instance = this
         repo = SmsRepository(this)
+        callLogRepo = CallLogRepository(this)
         notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         ensureNotificationChannels()
     }
@@ -397,6 +401,7 @@ class VoWiFiForegroundService : Service() {
                         }
 
                         override fun onCallEnded(reason: String) {
+                            recordEndedCall(reason)
                             stopAllTones()
                             notifManager.cancel(NOTIF_ID_INCOMING_CALL)
                             upgradeForegroundForCall(inCall = false)
@@ -602,8 +607,20 @@ class VoWiFiForegroundService : Service() {
             .build()
     }
 
+    private val callTrackLock = Any()
+    private var trackedCallSnapshot: ImsSipClient.ActiveCallInfo? = null
+    private var trackedCallCreatedAtMs: Long = 0L
+
     private fun handleCallStateChanged(info: ImsSipClient.ActiveCallInfo?) {
         currentCall = info
+        if (info != null && info.state != ImsSipClient.CallState.IDLE) {
+            synchronized(callTrackLock) {
+                if (trackedCallSnapshot?.callId != info.callId) {
+                    trackedCallCreatedAtMs = System.currentTimeMillis()
+                }
+                trackedCallSnapshot = info
+            }
+        }
         when (info?.state) {
             ImsSipClient.CallState.INCOMING_RINGING -> {
                 startIncomingRingtone()
@@ -796,8 +813,52 @@ class VoWiFiForegroundService : Service() {
         for (l in listeners) l.onStateChanged(state, statusText, phoneLabel)
     }
 
+    private fun recordEndedCall(reason: String) {
+        val snap: ImsSipClient.ActiveCallInfo?
+        val createdAt: Long
+        synchronized(callTrackLock) {
+            snap = trackedCallSnapshot
+            createdAt = trackedCallCreatedAtMs
+            trackedCallSnapshot = null
+            trackedCallCreatedAtMs = 0L
+        }
+        if (snap == null) return
+        val endMs = System.currentTimeMillis()
+        val wasConnected = snap.state == ImsSipClient.CallState.ACTIVE && snap.startedAtMs > 0L
+        val durationSec = if (wasConnected) {
+            ((endMs - snap.startedAtMs) / 1000L).coerceAtLeast(1L).toInt()
+        } else 0
+        val status = when {
+            wasConnected -> CallLogRepository.STATUS_CONNECTED
+            !snap.isOutgoing -> {
+                if (reason.contains("挂断")) CallLogRepository.STATUS_REJECTED
+                else CallLogRepository.STATUS_MISSED
+            }
+            else -> {
+                if (reason == "已挂断") CallLogRepository.STATUS_CANCELLED
+                else CallLogRepository.STATUS_FAILED
+            }
+        }
+        try {
+            callLogRepo.insertCallLog(
+                rawPeer = snap.peerDisplay,
+                isOutgoing = snap.isOutgoing,
+                status = status,
+                durationSec = durationSec,
+                reason = reason,
+                timestampMs = if (createdAt > 0L) createdAt else endMs
+            )
+            notifyCallLogsChanged()
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun notifySmsChanged() {
         for (l in listeners) l.onSmsDataChanged()
+    }
+
+    private fun notifyCallLogsChanged() {
+        for (l in listeners) l.onCallLogsChanged()
     }
 
     private fun acquireShortWakeLock(tag: String, timeoutMs: Long): PowerManager.WakeLock? {

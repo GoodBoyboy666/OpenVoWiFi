@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.furwolf.openvowifi.data.CallLogRepository
 import com.furwolf.openvowifi.data.SmsRepository
 import com.furwolf.openvowifi.data.VoWiFiConfig
 import com.furwolf.openvowifi.ike.IkeV2EpdgClient
@@ -32,6 +33,7 @@ import com.furwolf.openvowifi.ui.theme.OpenVoWiFiTheme
 class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
 
     private lateinit var repo: SmsRepository
+    private lateinit var callLogRepo: CallLogRepository
     private var uiState by mutableStateOf(OpenVoWiFiUiState())
 
     private var pendingDialNumber: String? = null
@@ -65,6 +67,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         override fun onSelectTab(tab: Int) {
             uiState = uiState.copy(currentTab = tab)
             if (tab == 0) refreshSmsData()
+            if (tab == 1) refreshCallLogs()
             if (tab == 3) refreshLogs()
         }
 
@@ -135,6 +138,16 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
                 return
             }
             executePlaceCall(destNumber)
+        }
+
+        override fun onDeleteCallLog(id: Long) {
+            callLogRepo.deleteCallLog(id)
+            refreshCallLogs()
+        }
+
+        override fun onClearCallLogs() {
+            callLogRepo.clearCallLogs()
+            refreshCallLogs()
         }
 
         override fun onAnswerCall() {
@@ -218,6 +231,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         repo = SmsRepository(this)
+        callLogRepo = CallLogRepository(this)
         uiState = uiState.copy(config = repo.loadConfig())
 
         setContent {
@@ -306,6 +320,12 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         }
     }
 
+    override fun onCallLogsChanged() {
+        runOnUiThread {
+            refreshCallLogs()
+        }
+    }
+
     override fun onCallStateChanged(call: ImsSipClient.ActiveCallInfo?) {
         runOnUiThread {
             val svc = VoWiFiForegroundService.instance
@@ -362,8 +382,13 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             conversations = repo.getConversations(),
             chatMessages = if (peer != null) repo.getMessages(peer) else emptyList(),
             totalUnread = repo.getTotalUnreadCount(),
+            callLogs = callLogRepo.getCallLogs(),
             logLines = VoWiFiForegroundService.getLogLinesSnapshot()
         )
+    }
+
+    private fun refreshCallLogs() {
+        uiState = uiState.copy(callLogs = callLogRepo.getCallLogs())
     }
 
     private fun refreshSmsData() {
