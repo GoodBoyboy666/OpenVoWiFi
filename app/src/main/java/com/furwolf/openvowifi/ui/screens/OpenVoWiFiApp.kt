@@ -53,6 +53,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -108,8 +109,8 @@ interface OpenVoWiFiActions {
     fun onPlaceCall(destNumber: String)
     fun onDeleteCallLog(id: Long)
     fun onClearCallLogs()
-    fun onAnswerCall()
-    fun onHangupCall()
+    fun onAnswerCall(callId: String)
+    fun onHangupCall(callId: String)
     fun onToggleMute()
     fun onToggleSpeaker()
     fun onSendDtmf(digit: Char)
@@ -298,17 +299,19 @@ fun OpenVoWiFiApp(
             exit = fadeOut() + slideOutVertically { it / 6 }
         ) {
             state.activeCall?.let { call ->
-                CallOverlayScreen(
-                    call = call,
-                    isMuted = state.isMuted,
-                    isSpeakerOn = state.isSpeakerOn,
-                    onMinimize = { actions.onMinimizeCall(true) },
-                    onAnswer = actions::onAnswerCall,
-                    onHangup = actions::onHangupCall,
-                    onToggleMute = actions::onToggleMute,
-                    onToggleSpeaker = actions::onToggleSpeaker,
-                    onSendDtmf = actions::onSendDtmf
-                )
+                key(call.callId) {
+                    CallOverlayScreen(
+                        call = call,
+                        isMuted = state.isMuted,
+                        isSpeakerOn = state.isSpeakerOn,
+                        onMinimize = { actions.onMinimizeCall(true) },
+                        onAnswer = { actions.onAnswerCall(call.callId) },
+                        onHangup = { actions.onHangupCall(call.callId) },
+                        onToggleMute = actions::onToggleMute,
+                        onToggleSpeaker = actions::onToggleSpeaker,
+                        onSendDtmf = actions::onSendDtmf
+                    )
+                }
             }
         }
     }
@@ -371,7 +374,7 @@ private fun OpenVoWiFiTopBar(
             val isOnline = connState == VoWiFiForegroundService.ConnState.ONLINE
             Button(
                 onClick = onToggleOnline,
-                enabled = !isConnecting,
+                enabled = true,
                 shape = RoundedCornerShape(20.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -384,10 +387,10 @@ private fun OpenVoWiFiTopBar(
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
                         strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Color.White
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("连接中", fontSize = 13.sp)
+                    Text("取消", fontSize = 13.sp)
                 } else {
                     Icon(
                         imageVector = Icons.Rounded.PowerSettingsNew,
@@ -409,7 +412,7 @@ private fun MiniCallBanner(
     onExpand: () -> Unit
 ) {
     var elapsedSec by remember(call.callId, call.startedAtMs) { mutableLongStateOf(0L) }
-    LaunchedEffect(call.state, call.startedAtMs) {
+    LaunchedEffect(call.callId, call.state, call.startedAtMs) {
         while (call.state == ImsSipClient.CallState.ACTIVE && call.startedAtMs > 0L) {
             elapsedSec = maxOf(0L, (System.currentTimeMillis() - call.startedAtMs) / 1000L)
             delay(1000L)
@@ -420,7 +423,7 @@ private fun MiniCallBanner(
             val dur = String.format(Locale.US, "%02d:%02d", elapsedSec / 60, elapsedSec % 60)
             "正在与 ${call.peerDisplay} 通话 ($dur) · 点击返回"
         }
-        ImsSipClient.CallState.INCOMING_RINGING -> "语音来电 ${call.peerDisplay} · 点击接听"
+        ImsSipClient.CallState.INCOMING_RINGING -> "语音来电 ${call.peerDisplay} · 点击查看"
         else -> "正在呼叫 ${call.peerDisplay} · 点击返回"
     }
 
