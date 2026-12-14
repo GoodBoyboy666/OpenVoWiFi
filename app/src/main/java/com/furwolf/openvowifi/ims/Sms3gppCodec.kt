@@ -3,6 +3,8 @@ package com.furwolf.openvowifi.ims
 import com.furwolf.openvowifi.util.HexUtils
 
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 
 /**
  * 3GPP TS 24.011 (RP-DATA / RP-ACK / RP-ERROR) + 3GPP TS 23.040 (SMS-DELIVER / SMS-SUBMIT)
@@ -30,6 +32,13 @@ object Sms3gppCodec {
             val concat: ConcatInfo? = null
         ) : DecodedRpMessage()
 
+        data class Malformed(
+            val rpMsgRef: Int,
+            val cause: Int = 96,
+            val reason: String,
+            val rawHex: String
+        ) : DecodedRpMessage()
+
         data class RpAck(val rpMsgRef: Int) : DecodedRpMessage()
         data class RpError(val rpMsgRef: Int, val cause: Int) : DecodedRpMessage()
         data class Unknown(val mti: Int, val rawHex: String) : DecodedRpMessage()
@@ -51,6 +60,13 @@ object Sms3gppCodec {
             else -> DecodedRpMessage.Unknown(mti, HexUtils.bytesToHex(data))
         }
     }
+
+    fun buildRpError(rpMsgRef: Int, cause: Int = 96): ByteArray = byteArrayOf(
+        0x04,
+        (rpMsgRef and 0xFF).toByte(),
+        0x01,
+        (cause and 0x7F).toByte()
+    )
 
     fun buildRpAck(rpMsgRef: Int): ByteArray = byteArrayOf(
         0x02,
@@ -87,18 +103,11 @@ object Sms3gppCodec {
                 }
             }
         } else {
-            val ucs2 = text.toByteArray(Charsets.UTF_16BE)
-            if (ucs2.size <= 140) {
+            if (text.length <= 70) {
+                val ucs2 = text.toByteArray(Charsets.UTF_16BE)
                 listOf(encodeSingleUcs2SubmitTpdu(nextTpMr(), destNumber, ucs2, udh = null))
             } else {
-                // 每片最多 134 字节 (67 个 UTF-16 字符)，确保按 2 字节对齐
-                val chunks = mutableListOf<ByteArray>()
-                var off = 0
-                while (off < ucs2.size) {
-                    val len = minOf(134, ucs2.size - off)
-                    chunks.add(ucs2.copyOfRange(off, off + len))
-                    off += len
-                }
+                val chunks = splitUcs2ByCodePoints(text, maxBytesPerPart = 134)
                 val total = minOf(chunks.size, 255)
                 chunks.take(total).mapIndexed { idx, part ->
                     val udh = byteArrayOf(0x05, 0x00, 0x03, (concatRef and 0xFF).toByte(), total.toByte(), (idx + 1).toByte())
@@ -136,11 +145,29 @@ object Sms3gppCodec {
         return standalone
     }
 
+    private fun splitUcs2ByCodePoints(text: String, maxBytesPerPart: Int): List<ByteArray> {
+        val parts = mutableListOf<ByteArray>()
+        var start = 0
+        var index = 0
+        while (index < text.length) {
+            val next = index + Character.charCount(Character.codePointAt(text, index))
+            if ((next - start) * 2 > maxBytesPerPart) {
+                parts.add(text.substring(start, index).toByteArray(Charsets.UTF_16BE))
+                start = index
+            }
+            index = next
+        }
+        if (start < index) parts.add(text.substring(start, index).toByteArray(Charsets.UTF_16BE))
+        return parts
+    }
+
     private fun decodeRpDataNetworkToMs(data: ByteArray, rpMr: Int): DecodedRpMessage {
         return try {
             var pos = 2
+            require(pos < data.size) { "Missing RP-OA length" }
             val oaLen = data[pos++].toInt() and 0xFF
-            val smsc = if (oaLen >= 2 && pos + oaLen <= data.size) {
+            require(pos + oaLen <= data.size) { "Truncated RP-OA" }
+            val smsc = if (oaLen >= 2) {
                 val tonNpi = data[pos].toInt() and 0xFF
                 val digits = decodeSwappedBcd(data, pos + 1, oaLen - 1)
                 if ((tonNpi and 0x70) == 0x10) "+$digits" else digits
@@ -149,33 +176,41 @@ object Sms3gppCodec {
             }
             pos += oaLen
 
+            require(pos < data.size) { "Missing RP-DA length" }
             val daLen = data[pos++].toInt() and 0xFF
+            require(pos + daLen <= data.size) { "Truncated RP-DA" }
             pos += daLen
 
+            require(pos < data.size) { "Missing RP-UD length" }
             val udLen = data[pos++].toInt() and 0xFF
-            val tpduEnd = minOf(pos + udLen, data.size)
-            val tpdu = data.copyOfRange(pos, tpduEnd)
-            decodeSmsDeliverTpdu(rpMr, smsc, tpdu)
+            require(udLen > 0 && pos + udLen <= data.size) { "Empty or truncated RP-UD" }
+            val tpdu = data.copyOfRange(pos, pos + udLen)
+            decodeSmsDeliverTpdu(rpMr, smsc, tpdu, data)
         } catch (e: Throwable) {
-            DecodedRpMessage.MtSms(
+            DecodedRpMessage.Malformed(
                 rpMsgRef = rpMr,
-                smsc = "",
-                sender = "(解析异常)",
-                timestamp = "",
-                text = "[解析失败: ${e.message}] RAW=${HexUtils.bytesToHex(data)}",
-                dcs = -1
+                cause = 96,
+                reason = e.message ?: e.javaClass.simpleName,
+                rawHex = HexUtils.bytesToHex(data)
             )
         }
     }
 
-    private fun decodeSmsDeliverTpdu(rpMr: Int, smsc: String, tpdu: ByteArray): DecodedRpMessage.MtSms {
+    private fun decodeSmsDeliverTpdu(rpMr: Int, smsc: String, tpdu: ByteArray, data: ByteArray): DecodedRpMessage {
         var p = 0
         val flags = tpdu[p++].toInt() and 0xFF
+        when (val mti = flags and 0x03) {
+            0 -> Unit
+            2 -> return DecodedRpMessage.Unknown(mti = 102, rawHex = HexUtils.bytesToHex(data))
+            else -> throw IllegalArgumentException("Invalid TP-MTI: $mti")
+        }
         val hasUdh = (flags and 0x40) != 0
 
+        require(p + 2 <= tpdu.size) { "Truncated TP-OA header" }
         val oaDigitsLen = tpdu[p++].toInt() and 0xFF
         val oaTonNpi = tpdu[p++].toInt() and 0xFF
         val oaByteLen = (oaDigitsLen + 1) / 2
+        require(p + oaByteLen <= tpdu.size) { "Truncated TP-OA" }
         val sender = if ((oaTonNpi and 0x70) == 0x50) {
             val septets = (oaDigitsLen * 4) / 7
             decodeGsm7Bit(tpdu, p, septets, 0)
@@ -185,42 +220,47 @@ object Sms3gppCodec {
         }
         p += oaByteLen
 
+        require(p + 1 + 1 + 7 + 1 <= tpdu.size) { "Truncated PID, DCS, SCTS or UDL" }
         p++ // TP-PID
         val dcs = tpdu[p++].toInt() and 0xFF
-        val timestamp = if (p + 7 <= tpdu.size) decodeScts(tpdu, p) else ""
+        val timestamp = decodeScts(tpdu, p)
         p += 7
 
-        val udl = if (p < tpdu.size) tpdu[p++].toInt() and 0xFF else 0
-        val udBytes = if (p <= tpdu.size) tpdu.copyOfRange(p, tpdu.size) else ByteArray(0)
+        val udl = tpdu[p++].toInt() and 0xFF
+        val udBytes = tpdu.copyOfRange(p, tpdu.size)
 
         val concat = if (hasUdh) parseConcatFromUdh(udBytes) else null
         val text = decodeUserData(udBytes, udl, dcs, hasUdh)
         return DecodedRpMessage.MtSms(rpMr, smsc, sender, timestamp, text, dcs, concat)
     }
 
+    private fun udhOctets(ud: ByteArray): Int {
+        require(ud.isNotEmpty()) { "Missing UDHL" }
+        val length = 1 + (ud[0].toInt() and 0xFF)
+        require(length <= ud.size) { "Truncated UDH" }
+        return length
+    }
+
     private fun parseConcatFromUdh(ud: ByteArray): ConcatInfo? {
-        if (ud.size < 6) return null
-        val udhl = ud[0].toInt() and 0xFF
-        val end = minOf(1 + udhl, ud.size)
+        val end = udhOctets(ud)
+        var concat: ConcatInfo? = null
         var i = 1
-        while (i + 2 <= end) {
+        while (i < end) {
+            require(i + 2 <= end) { "Truncated UDH element header" }
             val iei = ud[i].toInt() and 0xFF
             val len = ud[i + 1].toInt() and 0xFF
-            if (i + 2 + len > end) break
-            if (iei == 0x00 && len == 3) {
-                val ref = ud[i + 2].toInt() and 0xFF
-                val total = ud[i + 3].toInt() and 0xFF
-                val seq = ud[i + 4].toInt() and 0xFF
-                if (total > 1 && seq in 1..total) return ConcatInfo(ref, total, seq)
-            } else if (iei == 0x08 && len == 4) {
-                val ref = ((ud[i + 2].toInt() and 0xFF) shl 8) or (ud[i + 3].toInt() and 0xFF)
-                val total = ud[i + 4].toInt() and 0xFF
-                val seq = ud[i + 5].toInt() and 0xFF
-                if (total > 1 && seq in 1..total) return ConcatInfo(ref, total, seq)
+            require(i + 2 + len <= end) { "Truncated UDH element" }
+            if (iei == 0x00 || iei == 0x08) {
+                require(len == (if (iei == 0x00) 3 else 4)) { "Invalid concat IE length" }
+                val first = ud[i + 2].toInt() and 0xFF
+                val ref = if (len == 3) first else (first shl 8) or (ud[i + 3].toInt() and 0xFF)
+                val total = ud[i + len].toInt() and 0xFF
+                val seq = ud[i + len + 1].toInt() and 0xFF
+                if (concat == null && total > 1 && seq in 1..total) concat = ConcatInfo(ref, total, seq)
             }
             i += 2 + len
         }
-        return null
+        return concat
     }
 
     private fun decodeUserData(ud: ByteArray, udl: Int, dcs: Int, hasUdh: Boolean): String {
@@ -232,27 +272,24 @@ object Sms3gppCodec {
             else -> (dcs ushr 2) and 0x03
         }
 
-        return when (alphabet) {
-            2 -> {
-                val udhSkip = if (hasUdh && ud.isNotEmpty()) 1 + (ud[0].toInt() and 0xFF) else 0
-                val end = minOf(udl, ud.size)
-                if (udhSkip >= end) "" else String(ud.copyOfRange(udhSkip, end), Charsets.UTF_16BE)
-            }
-            1 -> {
-                val udhSkip = if (hasUdh && ud.isNotEmpty()) 1 + (ud[0].toInt() and 0xFF) else 0
-                val end = minOf(udl, ud.size)
-                if (udhSkip >= end) "" else String(ud.copyOfRange(udhSkip, end), Charsets.UTF_8)
-            }
-            else -> {
-                val skipSeptets = if (hasUdh && ud.isNotEmpty()) {
-                    val udhOctets = 1 + (ud[0].toInt() and 0xFF)
-                    ((udhOctets * 8) + 6) / 7
-                } else {
-                    0
-                }
-                decodeGsm7Bit(ud, 0, udl, skipSeptets)
-            }
+        val udhSkip = if (hasUdh) udhOctets(ud) else 0
+        if (alphabet == 1 || alphabet == 2) {
+            require(udl <= ud.size) { "Truncated TP-UD" }
+            require(udhSkip <= udl) { "UDH exceeds TP-UDL" }
+            val textLen = udl - udhSkip
+            if (alphabet == 1) return String(ud, udhSkip, textLen, Charsets.UTF_8)
+            require(textLen % 2 == 0) { "Odd UCS-2 payload length" }
+            return Charsets.UTF_16BE.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(ud, udhSkip, textLen)).toString()
         }
+
+        val requiredBytes = (udl * 7 + 7) / 8
+        require(requiredBytes <= ud.size) { "Truncated GSM-7 TP-UD" }
+        val skipSeptets = (udhSkip * 8 + 6) / 7
+        require(skipSeptets <= udl) { "UDH exceeds TP-UDL septets" }
+        return decodeGsm7Bit(ud, 0, udl, skipSeptets)
     }
 
     private fun writeSubmitHeader(out: ByteArrayOutputStream, hasUdh: Boolean, tpMr: Int, destNumber: String) {
