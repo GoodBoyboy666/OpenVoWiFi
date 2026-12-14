@@ -7,11 +7,13 @@ import com.furwolf.openvowifi.sim.AkaAuthResult
 import com.furwolf.openvowifi.sim.OmapiUsimClient
 import com.furwolf.openvowifi.sim.SimProfileInfo
 import com.furwolf.openvowifi.tunnel.EspTunnel
+import com.furwolf.openvowifi.util.HexUtils
 
 import android.util.Base64
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -116,6 +118,9 @@ class ImsSipClient(
     private val regCallId = "${UUID.randomUUID().toString().replace("-", "").take(16)}@${tunnel.localIpText}"
     private val regFromTag = UUID.randomUUID().toString().replace("-", "").take(10)
     private val sipInstanceUuid = UUID.randomUUID().toString()
+    private val wlanNodeId: String = generateLocallyAdministeredUnicastMac()
+    private val paniCountryIso: String? = MccCountryMap.resolveIsoCountry(profile.mcc)
+    @Volatile private var includePaniCountry: Boolean = paniCountryIso != null
     private val cseqCounter = AtomicInteger(0)
     private val rpMrCounter = AtomicInteger(1)
     private val tpMrCounter = AtomicInteger(1)
@@ -179,6 +184,7 @@ class ImsSipClient(
         log("IMPI (脱敏): ${maskSipId(impi)}")
         log("IMPU (脱敏): ${maskSipId(impu)}")
         log("本地端口/SPI: port-c=$clientPortC, port-s=$clientPortS, spi-c=$clientSpiC, spi-s=$clientSpiS")
+        log("P-Access-Network-Info: ${buildPaniHeaderValue()}")
 
         // 0. 连通性探测：依次检查候选 P-CSCF 的 ICMP 与 TCP 5060
         var chosenPcscfIdx = 0
@@ -221,7 +227,7 @@ class ImsSipClient(
     private fun runRegisterLoop(): Boolean {
         var authHeader = "Digest username=\"$impi\", realm=\"$imsDomain\", nonce=\"\", uri=\"sip:$imsDomain\", response=\"\""
 
-        for (attempt in 1..6) {
+        for (attempt in 1..8) {
             if (closed.get()) return false
             val cseq = cseqCounter.incrementAndGet()
             val req = buildRegisterRequest(cseq, authHeader, regExpiresSec)
@@ -247,6 +253,16 @@ class ImsSipClient(
                 200 -> {
                     onRegisterSuccess(resp)
                     return true
+                }
+
+                400 -> {
+                    if (includePaniCountry && !paniCountryIso.isNullOrBlank()) {
+                        log("⚠️ P-CSCF 返回 400 Bad Request，自动去掉 P-Access-Network-Info 的 country=$paniCountryIso 后重试...")
+                        includePaniCountry = false
+                        continue
+                    }
+                    logRegisterError(resp)
+                    return false
                 }
 
                 420 -> {
@@ -382,23 +398,43 @@ class ImsSipClient(
                 }
 
                 else -> {
-                    log("❌ REGISTER 返回错误状态: ${resp.startLine}")
-                    log("    --- 完整响应头 ---")
-                    for ((k, vals) in resp.headers) {
-                        for (v in vals) {
-                            log("    $k: ${maskImsiInText(v)}")
-                        }
-                    }
-                    if (resp.body.isNotEmpty()) {
-                        val bodyText = String(resp.body, Charsets.UTF_8).trim()
-                        log("    --- 响应正文 (${resp.body.size}B) ---")
-                        log("    ${maskImsiInText(bodyText)}")
-                    }
+                    logRegisterError(resp)
                     return false
                 }
             }
         }
         return false
+    }
+
+    private fun logRegisterError(resp: SipMessage) {
+        log("❌ REGISTER 返回错误状态: ${resp.startLine}")
+        log("    --- 完整响应头 ---")
+        for ((name, values) in resp.headers) {
+            for (value in values) {
+                log("    $name: ${maskImsiInText(value)}")
+            }
+        }
+        if (resp.body.isNotEmpty()) {
+            val bodyText = String(resp.body, Charsets.UTF_8).trim()
+            log("    --- 响应正文 (${resp.body.size}B) ---")
+            log("    ${maskImsiInText(bodyText)}")
+        }
+    }
+
+    private fun generateLocallyAdministeredUnicastMac(random: SecureRandom = IkeCrypto.random): String {
+        val bytes = ByteArray(6)
+        random.nextBytes(bytes)
+        bytes[0] = ((bytes[0].toInt() and 0xFE) or 0x02).toByte()
+        return HexUtils.bytesToHex(bytes).lowercase()
+    }
+
+    private fun buildPaniHeaderValue(): String {
+        val base = "IEEE-802.11;i-wlan-node-id=$wlanNodeId"
+        return if (includePaniCountry && !paniCountryIso.isNullOrBlank()) {
+            "$base;country=$paniCountryIso"
+        } else {
+            base
+        }
     }
 
     data class SendSmsResult(
@@ -1037,7 +1073,7 @@ class ImsSipClient(
             sb.append("Proxy-Require: sec-agree\r\n")
             sb.append("Security-Verify: $securityVerifyHeader\r\n")
         }
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         sb.append("User-Agent: IM-client/OMA1.0 OpenVoWiFi/1.0\r\n")
         sb.append("Content-Type: application/sdp\r\n")
         sb.append("Content-Length: ${sdpBytes.size}\r\n\r\n")
@@ -1108,7 +1144,7 @@ class ImsSipClient(
             sb.append("Proxy-Require: sec-agree\r\n")
             sb.append("Security-Verify: $securityVerifyHeader\r\n")
         }
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         for (h in extraHeaders) sb.append("$h\r\n")
         sb.append("Content-Length: 0\r\n\r\n")
         return sb.toString().toByteArray(Charsets.UTF_8)
@@ -1362,7 +1398,7 @@ class ImsSipClient(
             sb.append("Supported: path\r\n")
         }
         sb.append("Authorization: $authHeader\r\n")
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         sb.append("User-Agent: IM-client/OMA1.0 OpenVoWiFi/1.0\r\n")
         sb.append("Content-Length: 0\r\n\r\n")
         return sb.toString().toByteArray(Charsets.UTF_8)
@@ -1394,7 +1430,7 @@ class ImsSipClient(
         sb.append("CSeq: $cseq MESSAGE\r\n")
         sb.append("P-Preferred-Identity: <$fromUri>\r\n")
         sb.append("Accept-Contact: *;+g.3gpp.smsip\r\n")
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         if (useSecAgree && !securityVerifyHeader.isNullOrBlank()) {
             sb.append("Require: sec-agree\r\n")
             sb.append("Proxy-Require: sec-agree\r\n")
