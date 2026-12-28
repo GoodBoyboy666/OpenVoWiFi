@@ -37,29 +37,33 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
     private var uiState by mutableStateOf(OpenVoWiFiUiState())
 
     private var pendingDialNumber: String? = null
-    private var pendingAnswerCall: Boolean = false
+    private var pendingAnswerCallId: String? = null
+    private val pendingAnswerCall: Boolean get() = pendingAnswerCallId != null
+    private var micRequestInFlight = false
+    private var notificationAnswerId: String? = null
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { refreshPermissions() }
+    ) { granted ->
+        refreshPermissions()
+        if (granted) VoWiFiForegroundService.instance?.refreshForegroundNotification()
+    }
 
     private val micPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        micRequestInFlight = false
+        val dialNumber = pendingDialNumber
+        val answerCallId = pendingAnswerCallId
+        pendingDialNumber = null
+        pendingAnswerCallId = null
         refreshPermissions()
-        if (granted) {
-            val dialNum = pendingDialNumber
-            pendingDialNumber = null
-            if (!dialNum.isNullOrBlank()) {
-                executePlaceCall(dialNum)
-            } else if (pendingAnswerCall) {
-                pendingAnswerCall = false
-                VoWiFiForegroundService.instance?.answerCall()
-            }
-        } else {
-            pendingDialNumber = null
-            pendingAnswerCall = false
+        if (!granted || !uiState.hasMicPermission) {
             Toast.makeText(this, "未授予麦克风权限，无法进行语音通话", Toast.LENGTH_LONG).show()
+        } else if (answerCallId != null && isRinging(answerCallId)) {
+            VoWiFiForegroundService.instance?.answerCall(answerCallId)
+        } else if (!dialNumber.isNullOrBlank()) {
+            executePlaceCall(dialNumber)
         }
     }
 
@@ -80,7 +84,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
                 VoWiFiForegroundService.ConnState.ONLINE -> {
                     VoWiFiForegroundService.stopOnline(this@MainActivity)
                 }
-                VoWiFiForegroundService.ConnState.CONNECTING -> {}
+                VoWiFiForegroundService.ConnState.CONNECTING -> VoWiFiForegroundService.stopOnline(this@MainActivity)
             }
         }
 
@@ -128,13 +132,13 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         }
 
         override fun onPlaceCall(destNumber: String) {
+            if (destNumber.isBlank() || micRequestInFlight || liveCall() != null) return
             if (VoWiFiForegroundService.currentState != VoWiFiForegroundService.ConnState.ONLINE) {
                 Toast.makeText(this@MainActivity, "请先点击右上角「上线」", Toast.LENGTH_SHORT).show()
                 return
             }
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                pendingDialNumber = destNumber
-                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                requestMic(dialNumber = destNumber)
                 return
             }
             executePlaceCall(destNumber)
@@ -150,17 +154,19 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             refreshCallLogs()
         }
 
-        override fun onAnswerCall() {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                pendingAnswerCall = true
-                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                return
-            }
-            VoWiFiForegroundService.instance?.answerCall()
+        override fun onAnswerCall(callId: String) {
+            if (uiState.activeCall?.callId == callId) answerCallWithPermissionCheck(callId)
         }
 
-        override fun onHangupCall() {
-            VoWiFiForegroundService.instance?.hangupCall()
+        override fun onHangupCall(callId: String) {
+            val call = liveCall()?.takeIf { it.callId == callId } ?: return
+            pendingAnswerCallId = null
+            val service = VoWiFiForegroundService.instance ?: return
+            if (call.state == ImsSipClient.CallState.INCOMING_RINGING) {
+                service.rejectIncomingCallById(callId)
+            } else {
+                service.hangupCall(callId)
+            }
         }
 
         override fun onToggleMute() {
@@ -212,7 +218,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         }
 
         override fun onRequestMicPermission() {
-            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            requestMic()
         }
 
         override fun onClearLogs() {
@@ -233,6 +239,9 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         repo = SmsRepository(this)
         callLogRepo = CallLogRepository(this)
         uiState = uiState.copy(config = repo.loadConfig())
+        micRequestInFlight = savedInstanceState?.getBoolean("micRequestInFlight") == true
+        pendingDialNumber = savedInstanceState?.getString("pendingDialNumber")
+        pendingAnswerCallId = savedInstanceState?.getString("pendingAnswerCallId")
 
         setContent {
             OpenVoWiFiTheme {
@@ -252,11 +261,14 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             }
         }
 
-        handleIncomingIntent(intent)
         syncAllFromService()
         refreshPermissions()
+        val fromCall = intent.getBooleanExtra(VoWiFiForegroundService.EXTRA_OPEN_CALL, false) ||
+            intent.getBooleanExtra(VoWiFiForegroundService.EXTRA_ANSWER_CALL, false)
+        if (!fromCall || savedInstanceState == null) handleIncomingIntent(intent)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        if (savedInstanceState == null && !fromCall && uiState.activeCall == null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -265,6 +277,13 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         if (VoWiFiForegroundService.currentState == VoWiFiForegroundService.ConnState.OFFLINE) {
             runReadProfile()
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("micRequestInFlight", micRequestInFlight)
+        outState.putString("pendingDialNumber", pendingDialNumber)
+        outState.putString("pendingAnswerCallId", pendingAnswerCallId)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -285,6 +304,14 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         VoWiFiForegroundService.removeListener(this)
     }
 
+    override fun onPostResume() {
+        super.onPostResume()
+        refreshPermissions()
+        val callId = notificationAnswerId ?: return
+        notificationAnswerId = null
+        answerCallWithPermissionCheck(callId)
+    }
+
     // =========================================================================
     // VoWiFiForegroundService.Listener
     // =========================================================================
@@ -296,9 +323,9 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
     ) {
         runOnUiThread {
             uiState = uiState.copy(
-                connState = state,
-                statusText = statusText,
-                phoneLabel = phoneLabel,
+                connState = VoWiFiForegroundService.currentState,
+                statusText = VoWiFiForegroundService.currentStatusText,
+                phoneLabel = VoWiFiForegroundService.currentPhoneLabel,
                 learnedSmsc = VoWiFiForegroundService.currentLearnedSmsc
             )
         }
@@ -327,21 +354,12 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
     }
 
     override fun onCallStateChanged(call: ImsSipClient.ActiveCallInfo?) {
-        runOnUiThread {
-            val svc = VoWiFiForegroundService.instance
-            val shouldExpand = call != null && call.state == ImsSipClient.CallState.INCOMING_RINGING
-            uiState = uiState.copy(
-                activeCall = call,
-                callMinimized = if (call == null || shouldExpand) false else uiState.callMinimized,
-                isMuted = svc?.isMuted() == true,
-                isSpeakerOn = svc?.isSpeakerOn() == true
-            )
-        }
+        runOnUiThread { syncCall() }
     }
 
     override fun onCallEnded(reason: String) {
         runOnUiThread {
-            uiState = uiState.copy(activeCall = null, callMinimized = false, isMuted = false, isSpeakerOn = false)
+            syncCall()
             Toast.makeText(this, "通话结束：$reason", Toast.LENGTH_SHORT).show()
         }
     }
@@ -351,9 +369,20 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
     // =========================================================================
 
     private fun handleIncomingIntent(intent: Intent) {
-        if (intent.getBooleanExtra(VoWiFiForegroundService.EXTRA_OPEN_CALL, false)) {
+        val answer = intent.getBooleanExtra(VoWiFiForegroundService.EXTRA_ANSWER_CALL, false)
+        val token = intent.getStringExtra(VoWiFiForegroundService.EXTRA_ANSWER_TOKEN)
+        intent.removeExtra(VoWiFiForegroundService.EXTRA_ANSWER_TOKEN)
+        if (answer || intent.getBooleanExtra(VoWiFiForegroundService.EXTRA_OPEN_CALL, false)) {
+            val callId = intent.getStringExtra(VoWiFiForegroundService.EXTRA_CALL_ID)
             intent.removeExtra(VoWiFiForegroundService.EXTRA_OPEN_CALL)
-            uiState = uiState.copy(callMinimized = false, activeCall = VoWiFiForegroundService.currentCall)
+            intent.removeExtra(VoWiFiForegroundService.EXTRA_ANSWER_CALL)
+            intent.removeExtra(VoWiFiForegroundService.EXTRA_CALL_ID)
+            if (callId.isNullOrBlank() || liveCall()?.callId != callId) return
+            syncCall(expandId = callId)
+            if (answer && VoWiFiForegroundService.instance?.consumeIncomingAnswerToken(callId, token) == true) {
+                if (hasWindowFocus()) answerCallWithPermissionCheck(callId)
+                else notificationAnswerId = callId
+            }
             return
         }
         val openPeer = intent.getStringExtra(VoWiFiForegroundService.EXTRA_OPEN_PEER)
@@ -363,22 +392,62 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         }
     }
 
+    private fun liveCall() = VoWiFiForegroundService.currentCall?.takeUnless {
+        it.state == ImsSipClient.CallState.IDLE
+    }
+
+    private fun isRinging(callId: String): Boolean {
+        val call = liveCall() ?: return false
+        return call.callId == callId && !call.isOutgoing && call.state == ImsSipClient.CallState.INCOMING_RINGING
+    }
+
+    private fun answerCallWithPermissionCheck(callId: String) {
+        if (micRequestInFlight || !isRinging(callId)) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            VoWiFiForegroundService.instance?.answerCall(callId)
+        } else {
+            requestMic(answerId = callId)
+        }
+    }
+
+    private fun requestMic(dialNumber: String? = null, answerId: String? = null) {
+        if (micRequestInFlight) return
+        micRequestInFlight = true
+        pendingDialNumber = dialNumber
+        pendingAnswerCallId = answerId
+        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
     private fun executePlaceCall(destNumber: String) {
+        if (VoWiFiForegroundService.currentState != VoWiFiForegroundService.ConnState.ONLINE || liveCall() != null) return
         uiState = uiState.copy(callMinimized = false)
         VoWiFiForegroundService.instance?.placeCall(destNumber)
     }
 
-    private fun syncAllFromService() {
+    private fun syncCall(expandId: String? = null) {
+        val call = liveCall()
         val svc = VoWiFiForegroundService.instance
+        if (call != null) pendingDialNumber = null
+        if (pendingAnswerCall && (call?.state != ImsSipClient.CallState.INCOMING_RINGING || call.callId != pendingAnswerCallId)) {
+            pendingAnswerCallId = null
+        }
+        uiState = uiState.copy(
+            activeCall = call,
+            callMinimized = call != null && call.callId != expandId &&
+                call.callId == uiState.activeCall?.callId && uiState.callMinimized,
+            isMuted = call != null && svc?.isMuted() == true,
+            isSpeakerOn = call != null && svc?.isSpeakerOn() == true
+        )
+    }
+
+    private fun syncAllFromService() {
+        syncCall()
         val peer = uiState.activeChatPeer
         uiState = uiState.copy(
             connState = VoWiFiForegroundService.currentState,
             statusText = VoWiFiForegroundService.currentStatusText,
             phoneLabel = VoWiFiForegroundService.currentPhoneLabel,
             learnedSmsc = VoWiFiForegroundService.currentLearnedSmsc,
-            activeCall = VoWiFiForegroundService.currentCall,
-            isMuted = svc?.isMuted() == true,
-            isSpeakerOn = svc?.isSpeakerOn() == true,
             conversations = repo.getConversations(),
             chatMessages = if (peer != null) repo.getMessages(peer) else emptyList(),
             totalUnread = repo.getTotalUnreadCount(),
