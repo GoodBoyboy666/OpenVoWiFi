@@ -1,5 +1,6 @@
 package com.furwolf.openvowifi.service
 
+import com.furwolf.openvowifi.R
 import com.furwolf.openvowifi.data.CallLogRepository
 import com.furwolf.openvowifi.data.SmsRepository
 import com.furwolf.openvowifi.data.VoWiFiConfig
@@ -23,6 +24,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -347,12 +349,12 @@ class VoWiFiForegroundService : Service() {
 
     private fun handleCallFailure(sip: ImsSipClient, action: String, error: Throwable? = null) {
         val message = "${action}失败：${error ?: "SIP 客户端返回 false"}"
-        runCatching { appendGlobalLog(message) }
+        ignoreErrors { appendGlobalLog(message) }
         synchronized(sessionLock) {
             if (sip !== activeSip) return
-            if (currentCall == null) runCatching { upgradeForegroundForCall(inCall = false) }
+            if (currentCall == null) ignoreErrors { upgradeForegroundForCall(inCall = false) }
         }
-        if (error != null) runCatching {
+        if (error != null) ignoreErrors {
             mainHandler.post { Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show() }
         }
     }
@@ -472,7 +474,7 @@ class VoWiFiForegroundService : Service() {
                     onSocketCreated = { sock ->
                         synchronized(sessionLock) {
                             if (isCurrent(gen)) pendingIkeSocket = sock
-                            else runCatching { sock.close() }
+                            else ignoreErrors { sock.close() }
                         }
                     }
                 )
@@ -575,7 +577,7 @@ class VoWiFiForegroundService : Service() {
                     val socket = synchronized(sessionLock) {
                         if (isCurrent(gen)) pendingIkeSocket.also { clearPendingResources() } else null
                     }
-                    runCatching { socket?.close() }
+                    ignoreErrors { socket?.close() }
                     closeResources(sip, tunnel, usim)
                 }
                 releaseWakeLock(wl)
@@ -682,7 +684,7 @@ class VoWiFiForegroundService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val action = Notification.Action.Builder(
-                android.R.drawable.ic_menu_edit,
+                Icon.createWithResource(this, android.R.drawable.ic_menu_edit),
                 "复制验证码 $otp",
                 copyPi
             ).build()
@@ -726,14 +728,14 @@ class VoWiFiForegroundService : Service() {
         val detail = if (unread > 0) "$statusText · $unread 条未读短信" else statusText
 
         return Notification.Builder(this, CHANNEL_STATUS)
-            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setSmallIcon(R.drawable.ic_stat_vowifi_call)
             .setContentTitle("OpenVoWiFi · SIM$currentSimSlot")
             .setContentText(detail)
             .setOngoing(true)
             .setContentIntent(openPi)
             .addAction(
                 Notification.Action.Builder(
-                    android.R.drawable.ic_menu_close_clear_cancel,
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
                     "断开",
                     stopPi
                 ).build()
@@ -860,14 +862,26 @@ class VoWiFiForegroundService : Service() {
         val rejPi = PendingIntent.getService(this, callNotifReqCounter.incrementAndGet(), rejIntent, flags)
 
         val notif = Notification.Builder(this, CHANNEL_CALL)
-            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setSmallIcon(R.drawable.ic_stat_vowifi_call)
             .setContentTitle("VoWiFi 语音来电")
             .setContentText("主叫：$caller")
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_CALL)
             .setContentIntent(openPi)
-            .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_call, "接听", ansPi).build())
-            .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "拒接", rejPi).build())
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_call),
+                    "接听",
+                    ansPi
+                ).build()
+            )
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                    "拒接",
+                    rejPi
+                ).build()
+            )
             .build()
 
         notifManager.notify(NOTIF_ID_INCOMING_CALL, notif)
@@ -1009,7 +1023,7 @@ class VoWiFiForegroundService : Service() {
         if (connecting != null || sip != null || tunnel != null || usim != null) {
             lastCleanup = Thread({
                 if (connectingUsim != null) connecting?.interrupt()
-                runCatching { socket?.close() }
+                ignoreErrors { socket?.close() }
                 closeResources(connectingSip, connectingTunnel, connectingUsim)
                 closeResources(sip, tunnel, usim)
                 connecting?.join()
@@ -1100,6 +1114,13 @@ class VoWiFiForegroundService : Service() {
     private fun releaseWakeLock(wl: PowerManager.WakeLock?) {
         try {
             if (wl != null && wl.isHeld) wl.release()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private inline fun ignoreErrors(block: () -> Unit) {
+        try {
+            block()
         } catch (_: Throwable) {
         }
     }

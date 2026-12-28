@@ -440,7 +440,7 @@ class EspTunnel(
                 } catch (_: Throwable) {
                 }
             }
-            runCatching { onTcpClosed?.invoke(this) }
+            try { onTcpClosed?.invoke(this) } catch (_: Throwable) {}
         }
     }
 
