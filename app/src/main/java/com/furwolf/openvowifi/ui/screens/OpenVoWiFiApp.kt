@@ -80,6 +80,7 @@ data class OpenVoWiFiUiState(
     val connState: VoWiFiForegroundService.ConnState = VoWiFiForegroundService.ConnState.OFFLINE,
     val statusText: String = "未上线",
     val phoneLabel: String = "",
+    val serviceSimSlot: Int = VoWiFiConfig.SIM_SLOT_1,
     val learnedSmsc: String? = null,
     val currentTab: Int = 0,
     val activeChatPeer: String? = null,
@@ -97,7 +98,16 @@ data class OpenVoWiFiUiState(
     val hasNotifPermission: Boolean = true,
     val hasMicPermission: Boolean = true,
     val logLines: List<String> = emptyList()
-)
+) {
+    val activeSimSlot: Int
+        get() = if (connState == VoWiFiForegroundService.ConnState.OFFLINE) {
+            config.normalizedSimSlot
+        } else {
+            VoWiFiConfig.normalizeSimSlot(serviceSimSlot)
+        }
+
+    val activeSimLabel: String get() = "SIM$activeSimSlot"
+}
 
 interface OpenVoWiFiActions {
     fun onSelectTab(tab: Int)
@@ -116,6 +126,7 @@ interface OpenVoWiFiActions {
     fun onSendDtmf(digit: Char)
     fun onMinimizeCall(minimized: Boolean)
     fun onUpdateConfig(config: VoWiFiConfig, showToast: Boolean)
+    fun onSelectSimSlot(slot: Int)
     fun onReadCard()
     fun onTestEpdg()
     fun onRunSimProbe()
@@ -150,6 +161,8 @@ fun OpenVoWiFiApp(
                     OpenVoWiFiTopBar(
                         connState = state.connState,
                         statusText = state.statusText,
+                        simSlot = state.activeSimSlot,
+                        simLabel = state.activeSimLabel,
                         onToggleOnline = actions::onToggleOnline
                     )
                     if (showMiniCallBanner) {
@@ -246,6 +259,7 @@ fun OpenVoWiFiApp(
                         2 -> ConfigScreen(
                             state = state,
                             onUpdateConfig = actions::onUpdateConfig,
+                            onSelectSimSlot = actions::onSelectSimSlot,
                             onReadCard = actions::onReadCard,
                             onTestEpdg = actions::onTestEpdg,
                             onRunSimProbe = actions::onRunSimProbe,
@@ -322,12 +336,24 @@ fun OpenVoWiFiApp(
 private fun OpenVoWiFiTopBar(
     connState: VoWiFiForegroundService.ConnState,
     statusText: String,
+    simSlot: Int,
+    simLabel: String,
     onToggleOnline: () -> Unit
 ) {
     val dotColor = when (connState) {
         VoWiFiForegroundService.ConnState.ONLINE -> Color(0xFF1F9D55)
         VoWiFiForegroundService.ConnState.CONNECTING -> Color(0xFFE5A00D)
         VoWiFiForegroundService.ConnState.OFFLINE -> MaterialTheme.colorScheme.outline
+    }
+    val simBadgeContainer = if (simSlot == VoWiFiConfig.SIM_SLOT_2) {
+        MaterialTheme.colorScheme.secondaryContainer
+    } else {
+        MaterialTheme.colorScheme.primaryContainer
+    }
+    val simBadgeContent = if (simSlot == VoWiFiConfig.SIM_SLOT_2) {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    } else {
+        MaterialTheme.colorScheme.onPrimaryContainer
     }
 
     TopAppBar(
@@ -364,8 +390,24 @@ private fun OpenVoWiFiTopBar(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = simBadgeContainer
+                    ) {
+                        Text(
+                            text = simLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = simBadgeContent,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                    }
                 }
             }
         },

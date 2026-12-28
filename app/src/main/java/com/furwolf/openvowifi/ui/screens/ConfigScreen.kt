@@ -23,11 +23,15 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,11 +47,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.furwolf.openvowifi.data.VoWiFiConfig
+import com.furwolf.openvowifi.service.VoWiFiForegroundService
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConfigScreen(
     state: OpenVoWiFiUiState,
     onUpdateConfig: (VoWiFiConfig, Boolean) -> Unit,
+    onSelectSimSlot: (Int) -> Unit,
     onReadCard: () -> Unit,
     onTestEpdg: () -> Unit,
     onRunSimProbe: () -> Unit,
@@ -59,6 +66,8 @@ fun ConfigScreen(
     var nai by remember { mutableStateOf(state.config.naiOverride) }
     var smsc by remember { mutableStateOf(state.config.smscOverride) }
     var envelopePlmn by remember { mutableStateOf("23487") }
+    val selectedSimSlot = state.config.normalizedSimSlot
+    val canSwitchSim = state.connState == VoWiFiForegroundService.ConnState.OFFLINE
 
     Column(
         modifier = Modifier
@@ -99,8 +108,35 @@ fun ConfigScreen(
             }
         }
 
-        // 卡片 1：当前 SIM / eSIM 信息
-        SettingsSectionCard(icon = Icons.Rounded.SimCard, title = "当前激活 SIM / eSIM Profile") {
+        // 卡片 1：SIM 卡槽切换与 Profile 信息
+        SettingsSectionCard(icon = Icons.Rounded.SimCard, title = "SIM 卡槽与 Profile 信息") {
+            val simOptions = listOf(
+                VoWiFiConfig.SIM_SLOT_1 to "SIM1（卡槽 1）",
+                VoWiFiConfig.SIM_SLOT_2 to "SIM2（卡槽 2）"
+            )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                simOptions.forEachIndexed { index, (slot, label) ->
+                    SegmentedButton(
+                        selected = selectedSimSlot == slot,
+                        onClick = { onSelectSimSlot(slot) },
+                        enabled = canSwitchSim,
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = index,
+                            count = simOptions.size
+                        ),
+                        label = { Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium) }
+                    )
+                }
+            }
+            if (!canSwitchSim) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "当前服务在线或连接中，请先点击右上角「断开」再切换 SIM 卡",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(10.dp))
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
@@ -122,7 +158,7 @@ fun ConfigScreen(
             ) {
                 Icon(Icons.Rounded.SimCard, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("读取当前卡信息")
+                Text("读取 SIM$selectedSimSlot 信息")
             }
         }
 
@@ -132,7 +168,7 @@ fun ConfigScreen(
                 value = epdg,
                 onValueChange = {
                     epdg = it
-                    onUpdateConfig(VoWiFiConfig(it, apn, nai, smsc), false)
+                    onUpdateConfig(state.config.copy(epdgOverride = it, apn = apn, naiOverride = nai, smscOverride = smsc), false)
                 },
                 label = { Text("ePDG 域名 / IP") },
                 placeholder = { Text(state.defaultEpdgHint.ifEmpty { "留空按当前卡 MCC/MNC 自动推导" }) },
@@ -144,7 +180,7 @@ fun ConfigScreen(
                 value = apn,
                 onValueChange = {
                     apn = it
-                    onUpdateConfig(VoWiFiConfig(epdg, it, nai, smsc), false)
+                    onUpdateConfig(state.config.copy(epdgOverride = epdg, apn = it, naiOverride = nai, smscOverride = smsc), false)
                 },
                 label = { Text("APN (IDr)") },
                 placeholder = { Text("默认 ims") },
@@ -156,7 +192,7 @@ fun ConfigScreen(
                 value = nai,
                 onValueChange = {
                     nai = it
-                    onUpdateConfig(VoWiFiConfig(epdg, apn, it, smsc), false)
+                    onUpdateConfig(state.config.copy(epdgOverride = epdg, apn = apn, naiOverride = it, smscOverride = smsc), false)
                 },
                 label = { Text("NAI 覆盖（可选）") },
                 placeholder = { Text("留空按 3GPP 标准自动生成") },
@@ -168,7 +204,7 @@ fun ConfigScreen(
                 value = smsc,
                 onValueChange = {
                     smsc = it
-                    onUpdateConfig(VoWiFiConfig(epdg, apn, nai, it), false)
+                    onUpdateConfig(state.config.copy(epdgOverride = epdg, apn = apn, naiOverride = nai, smscOverride = it), false)
                 },
                 label = { Text("SMSC 短信中心号码") },
                 placeholder = {
@@ -180,7 +216,7 @@ fun ConfigScreen(
             )
             Spacer(Modifier.height(12.dp))
             Button(
-                onClick = { onUpdateConfig(VoWiFiConfig(epdg, apn, nai, smsc), true) },
+                onClick = { onUpdateConfig(state.config.copy(epdgOverride = epdg, apn = apn, naiOverride = nai, smscOverride = smsc), true) },
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))

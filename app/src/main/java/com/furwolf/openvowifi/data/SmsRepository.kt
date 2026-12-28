@@ -29,8 +29,19 @@ data class VoWiFiConfig(
     val epdgOverride: String = "",
     val apn: String = "ims",
     val naiOverride: String = "",
-    val smscOverride: String = ""
-)
+    val smscOverride: String = "",
+    val simSlot: Int = SIM_SLOT_1
+) {
+    companion object {
+        const val SIM_SLOT_1 = 1
+        const val SIM_SLOT_2 = 2
+
+        fun normalizeSimSlot(slot: Int): Int = if (slot == SIM_SLOT_2) SIM_SLOT_2 else SIM_SLOT_1
+    }
+
+    val normalizedSimSlot: Int get() = normalizeSimSlot(simSlot)
+    val simLabel: String get() = "SIM$normalizedSimSlot"
+}
 
 /**
  * 原生 SQLite 本地短信数据库 + SharedPreferences 参数持久化（零第三方依赖）
@@ -234,7 +245,8 @@ class SmsRepository(context: Context) : SQLiteOpenHelper(
         epdgOverride = prefs.getString("epdg_override", "") ?: "",
         apn = prefs.getString("apn", "ims") ?: "ims",
         naiOverride = prefs.getString("nai_override", "") ?: "",
-        smscOverride = prefs.getString("smsc_override", "") ?: ""
+        smscOverride = prefs.getString("smsc_override", "") ?: "",
+        simSlot = VoWiFiConfig.normalizeSimSlot(prefs.getInt("sim_slot", VoWiFiConfig.SIM_SLOT_1))
     )
 
     fun saveConfig(cfg: VoWiFiConfig) {
@@ -243,6 +255,7 @@ class SmsRepository(context: Context) : SQLiteOpenHelper(
             .putString("apn", cfg.apn.trim().ifEmpty { "ims" })
             .putString("nai_override", cfg.naiOverride.trim())
             .putString("smsc_override", cfg.smscOverride.trim())
+            .putInt("sim_slot", cfg.normalizedSimSlot)
             .apply()
     }
 }

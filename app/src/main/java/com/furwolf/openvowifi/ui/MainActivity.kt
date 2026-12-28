@@ -29,6 +29,7 @@ import com.furwolf.openvowifi.ui.screens.OpenVoWiFiActions
 import com.furwolf.openvowifi.ui.screens.OpenVoWiFiApp
 import com.furwolf.openvowifi.ui.screens.OpenVoWiFiUiState
 import com.furwolf.openvowifi.ui.theme.OpenVoWiFiTheme
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
 
@@ -41,6 +42,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
     private val pendingAnswerCall: Boolean get() = pendingAnswerCallId != null
     private var micRequestInFlight = false
     private var notificationAnswerId: String? = null
+    private val readProfileGen = AtomicLong(0)
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -188,11 +190,29 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         }
 
         override fun onUpdateConfig(config: VoWiFiConfig, showToast: Boolean) {
-            uiState = uiState.copy(config = config)
-            repo.saveConfig(config)
+            val normalized = config.copy(simSlot = config.normalizedSimSlot)
+            uiState = uiState.copy(config = normalized)
+            repo.saveConfig(normalized)
             if (showToast) {
                 Toast.makeText(this@MainActivity, "配置已保存", Toast.LENGTH_SHORT).show()
             }
+        }
+
+        override fun onSelectSimSlot(slot: Int) {
+            val targetSlot = VoWiFiConfig.normalizeSimSlot(slot)
+            if (VoWiFiForegroundService.currentState != VoWiFiForegroundService.ConnState.OFFLINE) {
+                Toast.makeText(this@MainActivity, "服务在线中，请先断开再切换 SIM 卡", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (uiState.config.normalizedSimSlot == targetSlot) return
+            val updated = uiState.config.copy(simSlot = targetSlot)
+            repo.saveConfig(updated)
+            uiState = uiState.copy(
+                config = updated,
+                defaultEpdgHint = "",
+                learnedSmsc = null
+            )
+            runReadProfile()
         }
 
         override fun onReadCard() {
@@ -326,6 +346,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
                 connState = VoWiFiForegroundService.currentState,
                 statusText = VoWiFiForegroundService.currentStatusText,
                 phoneLabel = VoWiFiForegroundService.currentPhoneLabel,
+                serviceSimSlot = VoWiFiForegroundService.currentSimSlot,
                 learnedSmsc = VoWiFiForegroundService.currentLearnedSmsc
             )
         }
@@ -447,6 +468,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             connState = VoWiFiForegroundService.currentState,
             statusText = VoWiFiForegroundService.currentStatusText,
             phoneLabel = VoWiFiForegroundService.currentPhoneLabel,
+            serviceSimSlot = VoWiFiForegroundService.currentSimSlot,
             learnedSmsc = VoWiFiForegroundService.currentLearnedSmsc,
             conversations = repo.getConversations(),
             chatMessages = if (peer != null) repo.getMessages(peer) else emptyList(),
@@ -487,19 +509,33 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             Toast.makeText(this, "服务在线中，请先断开再单独读卡", Toast.LENGTH_SHORT).show()
             return
         }
-        uiState = uiState.copy(cardInfoText = "正在通过 OMAPI 读取当前激活 Profile...")
+        val simSlot = uiState.config.normalizedSimSlot
+        val gen = readProfileGen.incrementAndGet()
+        uiState = uiState.copy(cardInfoText = "正在通过 OMAPI 读取 SIM$simSlot Profile...")
         Thread {
             try {
                 OmapiUsimClient(applicationContext).use { usim ->
-                    if (!usim.connect(log = VoWiFiForegroundService::appendGlobalLog)) {
+                    if (!usim.connect(simSlot = simSlot, log = VoWiFiForegroundService::appendGlobalLog)) {
                         runOnUiThread {
-                            uiState = uiState.copy(cardInfoText = "❌ OMAPI 连接失败（请确认应用签名已获卡片 ARA-M 授权）")
+                            if (gen == readProfileGen.get()) {
+                                uiState = uiState.copy(
+                                    cardInfoText = "❌ SIM$simSlot OMAPI 连接失败（请确认该卡槽已插卡/启用 eSIM 且应用签名已获卡片 ARA-M 授权）",
+                                    defaultEpdgHint = ""
+                                )
+                            }
                         }
                         return@Thread
                     }
                     val profile = usim.readProfileInfo(VoWiFiForegroundService::appendGlobalLog)
                     if (profile == null) {
-                        runOnUiThread { uiState = uiState.copy(cardInfoText = "❌ 读取 EF_IMSI 失败") }
+                        runOnUiThread {
+                            if (gen == readProfileGen.get()) {
+                                uiState = uiState.copy(
+                                    cardInfoText = "❌ 读取 SIM$simSlot EF_IMSI 失败",
+                                    defaultEpdgHint = ""
+                                )
+                            }
+                        }
                         return@Thread
                     }
                     val masked = if (profile.imsi.length > 8) "${profile.imsi.take(6)}******${profile.imsi.takeLast(3)}" else profile.imsi
@@ -512,15 +548,21 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
                         append("卡内 SMSC  : ${profile.smscNumber ?: "(未读到，收信时自动学习)"}")
                     }
                     runOnUiThread {
-                        uiState = uiState.copy(
-                            cardInfoText = summary,
-                            defaultEpdgHint = profile.defaultEpdgFqdn,
-                            learnedSmsc = profile.smscNumber ?: uiState.learnedSmsc
-                        )
+                        if (gen == readProfileGen.get()) {
+                            uiState = uiState.copy(
+                                cardInfoText = summary,
+                                defaultEpdgHint = profile.defaultEpdgFqdn,
+                                learnedSmsc = profile.smscNumber ?: uiState.learnedSmsc
+                            )
+                        }
                     }
                 }
             } catch (e: Throwable) {
-                runOnUiThread { uiState = uiState.copy(cardInfoText = "读卡异常: ${e.message}") }
+                runOnUiThread {
+                    if (gen == readProfileGen.get()) {
+                        uiState = uiState.copy(cardInfoText = "SIM$simSlot 读卡异常: ${e.message}")
+                    }
+                }
             }
         }.start()
     }
@@ -531,13 +573,15 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             return
         }
         val cfg = uiState.config
+        val simSlot = cfg.normalizedSimSlot
         repo.saveConfig(cfg)
         VoWiFiForegroundService.clearLogs()
         uiState = uiState.copy(currentTab = 3, logLines = emptyList())
         Thread {
             try {
+                VoWiFiForegroundService.appendGlobalLog("目标卡槽 : SIM$simSlot")
                 OmapiUsimClient(applicationContext).use { usim ->
-                    if (!usim.connect(log = VoWiFiForegroundService::appendGlobalLog)) return@Thread
+                    if (!usim.connect(simSlot = simSlot, log = VoWiFiForegroundService::appendGlobalLog)) return@Thread
                     val profile = usim.readProfileInfo(VoWiFiForegroundService::appendGlobalLog) ?: return@Thread
                     IkeV2EpdgClient().connectAndAcquireImsConfig(
                         usimClient = usim,
@@ -560,10 +604,12 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             Toast.makeText(this, "请先断开在线服务再执行诊断", Toast.LENGTH_SHORT).show()
             return
         }
+        val simSlot = uiState.config.normalizedSimSlot
         VoWiFiForegroundService.clearLogs()
         uiState = uiState.copy(currentTab = 3, logLines = emptyList())
         Thread {
             try {
+                VoWiFiForegroundService.appendGlobalLog("当前配置卡槽 : SIM$simSlot")
                 SimProbeEngine(applicationContext).runAllProbes(VoWiFiForegroundService::appendGlobalLog)
             } catch (e: Throwable) {
                 VoWiFiForegroundService.appendGlobalLog("[异常] ${e.javaClass.name}: ${e.message}")
@@ -576,12 +622,15 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             Toast.makeText(this, "请先断开在线服务再测试 ENVELOPE", Toast.LENGTH_SHORT).show()
             return
         }
+        val simSlot = uiState.config.normalizedSimSlot
+        val gen = readProfileGen.incrementAndGet()
         VoWiFiForegroundService.clearLogs()
         uiState = uiState.copy(currentTab = 3, logLines = emptyList())
         Thread {
             try {
+                VoWiFiForegroundService.appendGlobalLog("目标卡槽 : SIM$simSlot")
                 OmapiUsimClient(applicationContext).use { usim ->
-                    if (!usim.connect(log = VoWiFiForegroundService::appendGlobalLog)) return@Thread
+                    if (!usim.connect(simSlot = simSlot, log = VoWiFiForegroundService::appendGlobalLog)) return@Thread
                     usim.testSendLocationEnvelope(plmn, VoWiFiForegroundService::appendGlobalLog)
                     val profile = usim.readProfileInfo { }
                     if (profile != null) {
@@ -595,11 +644,13 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
                             append("卡内 SMSC  : ${profile.smscNumber ?: "(未读到，收信时自动学习)"}")
                         }
                         runOnUiThread {
-                            uiState = uiState.copy(
-                                cardInfoText = summary,
-                                defaultEpdgHint = profile.defaultEpdgFqdn,
-                                learnedSmsc = profile.smscNumber ?: uiState.learnedSmsc
-                            )
+                            if (gen == readProfileGen.get()) {
+                                uiState = uiState.copy(
+                                    cardInfoText = summary,
+                                    defaultEpdgHint = profile.defaultEpdgFqdn,
+                                    learnedSmsc = profile.smscNumber ?: uiState.learnedSmsc
+                                )
+                            }
                         }
                     }
                 }

@@ -2,6 +2,7 @@ package com.furwolf.openvowifi.service
 
 import com.furwolf.openvowifi.data.CallLogRepository
 import com.furwolf.openvowifi.data.SmsRepository
+import com.furwolf.openvowifi.data.VoWiFiConfig
 import com.furwolf.openvowifi.ike.IkeV2EpdgClient
 import com.furwolf.openvowifi.ims.ImsSipClient
 import com.furwolf.openvowifi.ims.Sms3gppCodec
@@ -97,6 +98,8 @@ class VoWiFiForegroundService : Service() {
         @Volatile var currentStatusText: String = "未上线"
             private set
         @Volatile var currentPhoneLabel: String = ""
+            private set
+        @Volatile var currentSimSlot: Int = VoWiFiConfig.SIM_SLOT_1
             private set
         @Volatile var currentLearnedSmsc: String? = null
             private set
@@ -247,6 +250,7 @@ class VoWiFiForegroundService : Service() {
                 reconnectAttempt = 0
                 reconnectFuture?.cancel(false)
                 reconnectFuture = null
+                currentSimSlot = repo.loadConfig().normalizedSimSlot
                 val gen = sessionGen.incrementAndGet()
                 enterForeground("正在连接 ePDG 并注册 IMS...")
                 connectAsync(gen, isReconnect = false)
@@ -438,8 +442,10 @@ class VoWiFiForegroundService : Service() {
             val log: (String) -> Unit = { if (isCurrent(gen)) appendGlobalLog(it) }
             try {
                 val cfg = repo.loadConfig()
+                val simSlot = cfg.normalizedSimSlot
+                currentSimSlot = simSlot
                 log("========================================")
-                log("VoWiFi 前台服务启动")
+                log("VoWiFi 前台服务启动 (SIM$simSlot)")
                 log("========================================")
 
                 usim = OmapiUsimClient(applicationContext)
@@ -447,8 +453,8 @@ class VoWiFiForegroundService : Service() {
                     if (!isCurrent(gen)) return@Thread
                     pendingUsim = usim
                 }
-                if (!usim.connect(log = log)) {
-                    log("❌ 无法通过 OMAPI 打开 USIM（请确认应用签名已获卡片 ARA-M 授权）")
+                if (!usim.connect(simSlot = simSlot, log = log)) {
+                    log("❌ 无法通过 OMAPI 打开 SIM$simSlot USIM（请确认该卡槽已插卡/启用 eSIM 且应用签名已获卡片 ARA-M 授权）")
                     failAndStop(gen, "OMAPI 连接失败")
                     return@Thread
                 }
@@ -727,7 +733,7 @@ class VoWiFiForegroundService : Service() {
 
         return Notification.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setContentTitle("OpenVoWiFi")
+            .setContentTitle("OpenVoWiFi · SIM$currentSimSlot")
             .setContentText(detail)
             .setOngoing(true)
             .setContentIntent(openPi)

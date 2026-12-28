@@ -57,6 +57,16 @@ class OmapiUsimClient(private val context: Context) : Closeable {
     var activeReaderName: String = ""
         private set
 
+    internal data class OmapiReaderCandidate(
+        val name: String,
+        val present: Boolean
+    )
+
+    internal sealed class ReaderSelectionResult {
+        data class Matched(val readerNames: List<String>) : ReaderSelectionResult()
+        data class Failed(val reason: String) : ReaderSelectionResult()
+    }
+
     companion object {
         private val AID_USIM_PREFIX = HexUtils.hexToBytes("A0000000871002")
         private val AID_ISIM_PREFIX = HexUtils.hexToBytes("A0000000871004")
@@ -65,10 +75,73 @@ class OmapiUsimClient(private val context: Context) : Closeable {
             "346", "348", "350", "352", "354", "356", "358", "360", "365", "366",
             "376", "708", "722", "732"
         )
+
+        internal fun isSimReaderName(name: String): Boolean {
+            val trimmed = name.trim()
+            return trimmed.startsWith("SIM", ignoreCase = true) ||
+                trimmed.startsWith("UICC", ignoreCase = true)
+        }
+
+        /**
+         * 解析 OMAPI Reader 名称对应的卡槽号（1=SIM1, 2=SIM2）。
+         * 支持常见命名：SIM1 / SIM2 / SIM 1 / UICC1 / UICC2，无编号的 SIM / UICC 归为卡槽 1。
+         */
+        internal fun parseSimSlotFromReaderName(name: String): Int? {
+            val trimmed = name.trim()
+            if (!isSimReaderName(trimmed)) return null
+            val suffix = when {
+                trimmed.startsWith("UICC", ignoreCase = true) -> trimmed.substring(4).trim()
+                trimmed.startsWith("SIM", ignoreCase = true) -> trimmed.substring(3).trim()
+                else -> return null
+            }
+            if (suffix.isEmpty()) return 1
+            val digits = suffix.takeWhile { it.isDigit() }
+            return digits.toIntOrNull()?.takeIf { it > 0 }
+        }
+
+        internal fun selectReaders(
+            readers: List<OmapiReaderCandidate>,
+            preferredReader: String? = null,
+            simSlot: Int? = null
+        ): ReaderSelectionResult {
+            val simReaders = readers.filter { isSimReaderName(it.name) }
+            if (simReaders.isEmpty()) {
+                return ReaderSelectionResult.Failed("未发现任何 SIM OMAPI Reader")
+            }
+
+            if (simSlot != null) {
+                val slotReaders = simReaders.filter { parseSimSlotFromReaderName(it.name) == simSlot }
+                if (slotReaders.isEmpty()) {
+                    val available = simReaders.joinToString(", ") { "${it.name}(在位=${it.present})" }
+                    return ReaderSelectionResult.Failed("未找到 SIM$simSlot 对应的 OMAPI Reader（当前设备: $available）")
+                }
+                val presentSlotReaders = slotReaders.filter { it.present }
+                if (presentSlotReaders.isEmpty()) {
+                    return ReaderSelectionResult.Failed("SIM$simSlot 未检测到在位的 SIM / eSIM 卡（请确认该卡槽已插卡或已启用 Profile）")
+                }
+                return ReaderSelectionResult.Matched(presentSlotReaders.map { it.name })
+            }
+
+            val presentSimReaders = simReaders.filter { it.present }
+            if (presentSimReaders.isEmpty()) {
+                return ReaderSelectionResult.Failed("未发现在位的 SIM OMAPI Reader")
+            }
+
+            val ordered = if (!preferredReader.isNullOrBlank()) {
+                presentSimReaders.sortedByDescending { it.name.equals(preferredReader, ignoreCase = true) }
+            } else {
+                presentSimReaders.sortedBy { parseSimSlotFromReaderName(it.name) ?: Int.MAX_VALUE }
+            }
+            return ReaderSelectionResult.Matched(ordered.map { it.name })
+        }
     }
 
     @Synchronized
-    fun connect(preferredReader: String? = null, log: (String) -> Unit): Boolean {
+    fun connect(
+        preferredReader: String? = null,
+        simSlot: Int? = null,
+        log: (String) -> Unit
+    ): Boolean {
         close()
         val latch = CountDownLatch(1)
         val exec = Executors.newSingleThreadExecutor()
@@ -83,22 +156,21 @@ class OmapiUsimClient(private val context: Context) : Closeable {
             return false
         }
 
-        val simReaders = svc.readers.filter { r ->
-            r.isSecureElementPresent &&
-                (r.name.startsWith("SIM", ignoreCase = true) || r.name.startsWith("UICC", ignoreCase = true))
+        val selection = selectReaders(
+            readers = svc.readers.map { OmapiReaderCandidate(it.name, it.isSecureElementPresent) },
+            preferredReader = preferredReader,
+            simSlot = simSlot
+        )
+        val targetNames = when (selection) {
+            is ReaderSelectionResult.Matched -> selection.readerNames
+            is ReaderSelectionResult.Failed -> {
+                log("❌ ${selection.reason}")
+                close()
+                return false
+            }
         }
-
-        if (simReaders.isEmpty()) {
-            log("❌ 未发现在位的 SIM OMAPI Reader")
-            close()
-            return false
-        }
-
-        val orderedReaders = if (!preferredReader.isNullOrBlank()) {
-            simReaders.sortedByDescending { it.name.equals(preferredReader, ignoreCase = true) }
-        } else {
-            simReaders
-        }
+        val readerByName = svc.readers.associateBy { it.name }
+        val orderedReaders = targetNames.mapNotNull { readerByName[it] }
 
         for (reader in orderedReaders) {
             try {
