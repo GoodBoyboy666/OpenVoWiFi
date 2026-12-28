@@ -371,11 +371,15 @@ private fun OpenVoWiFiTopBar(
             val isOnline = connState == VoWiFiForegroundService.ConnState.ONLINE
             Button(
                 onClick = onToggleOnline,
-                enabled = !isConnecting,
+                enabled = true,
                 shape = RoundedCornerShape(20.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isOnline) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    containerColor = when {
+                        isOnline -> MaterialTheme.colorScheme.error
+                        isConnecting -> MaterialTheme.colorScheme.secondary
+                        else -> MaterialTheme.colorScheme.primary
+                    },
                     contentColor = Color.White
                 ),
                 modifier = Modifier.padding(end = 10.dp)
@@ -384,10 +388,10 @@ private fun OpenVoWiFiTopBar(
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
                         strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Color.White
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("连接中", fontSize = 13.sp)
+                    Text("取消", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 } else {
                     Icon(
                         imageVector = Icons.Rounded.PowerSettingsNew,

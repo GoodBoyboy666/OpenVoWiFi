@@ -38,6 +38,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
 
     private var pendingDialNumber: String? = null
     private var pendingAnswerCall: Boolean = false
+    private var pendingAnswerCallId: String? = null
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -53,12 +54,15 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             if (!dialNum.isNullOrBlank()) {
                 executePlaceCall(dialNum)
             } else if (pendingAnswerCall) {
+                val targetCallId = pendingAnswerCallId
                 pendingAnswerCall = false
-                VoWiFiForegroundService.instance?.answerCall()
+                pendingAnswerCallId = null
+                VoWiFiForegroundService.instance?.answerCall(expectedCallId = targetCallId)
             }
         } else {
             pendingDialNumber = null
             pendingAnswerCall = false
+            pendingAnswerCallId = null
             Toast.makeText(this, "未授予麦克风权限，无法进行语音通话", Toast.LENGTH_LONG).show()
         }
     }
@@ -77,10 +81,10 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
                     repo.saveConfig(uiState.config)
                     VoWiFiForegroundService.startOnline(this@MainActivity)
                 }
-                VoWiFiForegroundService.ConnState.ONLINE -> {
+                VoWiFiForegroundService.ConnState.ONLINE,
+                VoWiFiForegroundService.ConnState.CONNECTING -> {
                     VoWiFiForegroundService.stopOnline(this@MainActivity)
                 }
-                VoWiFiForegroundService.ConnState.CONNECTING -> {}
             }
         }
 
@@ -151,12 +155,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         }
 
         override fun onAnswerCall() {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                pendingAnswerCall = true
-                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                return
-            }
-            VoWiFiForegroundService.instance?.answerCall()
+            answerCallWithPermissionCheck(VoWiFiForegroundService.currentCall?.callId)
         }
 
         override fun onHangupCall() {
@@ -350,10 +349,31 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
     // 内部辅助方法
     // =========================================================================
 
+    private fun answerCallWithPermissionCheck(expectedCallId: String?) {
+        if (!VoWiFiForegroundService.isIncomingCallActionValid(VoWiFiForegroundService.currentCall, expectedCallId)) {
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingAnswerCall = true
+            pendingAnswerCallId = expectedCallId
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        VoWiFiForegroundService.instance?.answerCall(expectedCallId = expectedCallId)
+    }
+
     private fun handleIncomingIntent(intent: Intent) {
-        if (intent.getBooleanExtra(VoWiFiForegroundService.EXTRA_OPEN_CALL, false)) {
+        val openCall = intent.getBooleanExtra(VoWiFiForegroundService.EXTRA_OPEN_CALL, false)
+        val autoAnswer = intent.getBooleanExtra(VoWiFiForegroundService.EXTRA_AUTO_ANSWER_CALL, false)
+        val callId = intent.getStringExtra(VoWiFiForegroundService.EXTRA_CALL_ID)
+        if (openCall || autoAnswer) {
             intent.removeExtra(VoWiFiForegroundService.EXTRA_OPEN_CALL)
+            intent.removeExtra(VoWiFiForegroundService.EXTRA_AUTO_ANSWER_CALL)
+            intent.removeExtra(VoWiFiForegroundService.EXTRA_CALL_ID)
             uiState = uiState.copy(callMinimized = false, activeCall = VoWiFiForegroundService.currentCall)
+            if (autoAnswer) {
+                answerCallWithPermissionCheck(callId)
+            }
             return
         }
         val openPeer = intent.getStringExtra(VoWiFiForegroundService.EXTRA_OPEN_PEER)

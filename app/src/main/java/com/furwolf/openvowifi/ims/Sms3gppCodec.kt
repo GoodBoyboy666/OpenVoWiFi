@@ -3,6 +3,8 @@ package com.furwolf.openvowifi.ims
 import com.furwolf.openvowifi.util.HexUtils
 
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 
 /**
  * 3GPP TS 24.011 (RP-DATA / RP-ACK / RP-ERROR) + 3GPP TS 23.040 (SMS-DELIVER / SMS-SUBMIT)
@@ -32,6 +34,7 @@ object Sms3gppCodec {
 
         data class RpAck(val rpMsgRef: Int) : DecodedRpMessage()
         data class RpError(val rpMsgRef: Int, val cause: Int) : DecodedRpMessage()
+        data class DecodeError(val rpMsgRef: Int, val reason: String, val rawHex: String) : DecodedRpMessage()
         data class Unknown(val mti: Int, val rawHex: String) : DecodedRpMessage()
     }
 
@@ -59,6 +62,17 @@ object Sms3gppCodec {
         0x02,
         0x00,
         0x00
+    )
+
+    /**
+     * 3GPP TS 24.011 RP-ERROR (MS -> Network, MTI=4)
+     * 默认 cause=96 (Invalid mandatory information)，促使运营商重发损坏短信
+     */
+    fun buildRpError(rpMsgRef: Int, cause: Int = 96): ByteArray = byteArrayOf(
+        0x04,
+        rpMsgRef.toByte(),
+        0x01,
+        (cause and 0x7F).toByte()
     )
 
     /**
@@ -91,14 +105,8 @@ object Sms3gppCodec {
             if (ucs2.size <= 140) {
                 listOf(encodeSingleUcs2SubmitTpdu(nextTpMr(), destNumber, ucs2, udh = null))
             } else {
-                // 每片最多 134 字节 (67 个 UTF-16 字符)，确保按 2 字节对齐
-                val chunks = mutableListOf<ByteArray>()
-                var off = 0
-                while (off < ucs2.size) {
-                    val len = minOf(134, ucs2.size - off)
-                    chunks.add(ucs2.copyOfRange(off, off + len))
-                    off += len
-                }
+                // 按 Unicode 码点切分（每片最多 134 字节 / 67 个 UTF-16 码元），绝不劈开 4 字节 emoji 代理对
+                val chunks = splitUcs2ByCodePoints(text, maxBytesPerPart = 134)
                 val total = minOf(chunks.size, 255)
                 chunks.take(total).mapIndexed { idx, part ->
                     val udh = byteArrayOf(0x05, 0x00, 0x03, (concatRef and 0xFF).toByte(), total.toByte(), (idx + 1).toByte())
@@ -139,8 +147,10 @@ object Sms3gppCodec {
     private fun decodeRpDataNetworkToMs(data: ByteArray, rpMr: Int): DecodedRpMessage {
         return try {
             var pos = 2
+            require(pos < data.size) { "RP-DATA 截短: 缺少 RP-OA 长度" }
             val oaLen = data[pos++].toInt() and 0xFF
-            val smsc = if (oaLen >= 2 && pos + oaLen <= data.size) {
+            require(pos + oaLen <= data.size) { "RP-DATA 截短: RP-OA 越界 ($oaLen)" }
+            val smsc = if (oaLen >= 2) {
                 val tonNpi = data[pos].toInt() and 0xFF
                 val digits = decodeSwappedBcd(data, pos + 1, oaLen - 1)
                 if ((tonNpi and 0x70) == 0x10) "+$digits" else digits
@@ -149,33 +159,37 @@ object Sms3gppCodec {
             }
             pos += oaLen
 
+            require(pos < data.size) { "RP-DATA 截短: 缺少 RP-DA 长度" }
             val daLen = data[pos++].toInt() and 0xFF
+            require(pos + daLen <= data.size) { "RP-DATA 截短: RP-DA 越界 ($daLen)" }
             pos += daLen
 
+            require(pos < data.size) { "RP-DATA 截短: 缺少 RP-UD 长度" }
             val udLen = data[pos++].toInt() and 0xFF
-            val tpduEnd = minOf(pos + udLen, data.size)
-            val tpdu = data.copyOfRange(pos, tpduEnd)
+            require(udLen > 0 && pos + udLen <= data.size) {
+                "RP-DATA 截短: RP-UD 声明 ${udLen}B 但剩余 ${data.size - pos}B"
+            }
+            val tpdu = data.copyOfRange(pos, pos + udLen)
             decodeSmsDeliverTpdu(rpMr, smsc, tpdu)
         } catch (e: Throwable) {
-            DecodedRpMessage.MtSms(
+            DecodedRpMessage.DecodeError(
                 rpMsgRef = rpMr,
-                smsc = "",
-                sender = "(解析异常)",
-                timestamp = "",
-                text = "[解析失败: ${e.message}] RAW=${HexUtils.bytesToHex(data)}",
-                dcs = -1
+                reason = e.message ?: e.javaClass.simpleName,
+                rawHex = HexUtils.bytesToHex(data)
             )
         }
     }
 
     private fun decodeSmsDeliverTpdu(rpMr: Int, smsc: String, tpdu: ByteArray): DecodedRpMessage.MtSms {
         var p = 0
+        require(tpdu.size >= 12) { "SMS-DELIVER TPDU 过短: ${tpdu.size}B" }
         val flags = tpdu[p++].toInt() and 0xFF
         val hasUdh = (flags and 0x40) != 0
 
         val oaDigitsLen = tpdu[p++].toInt() and 0xFF
         val oaTonNpi = tpdu[p++].toInt() and 0xFF
         val oaByteLen = (oaDigitsLen + 1) / 2
+        require(p + oaByteLen <= tpdu.size) { "TP-OA 地址截短: 需要 ${oaByteLen}B" }
         val sender = if ((oaTonNpi and 0x70) == 0x50) {
             val septets = (oaDigitsLen * 4) / 7
             decodeGsm7Bit(tpdu, p, septets, 0)
@@ -185,13 +199,20 @@ object Sms3gppCodec {
         }
         p += oaByteLen
 
+        require(p + 10 <= tpdu.size) { "SMS-DELIVER 缺少 PID/DCS/SCTS/UDL 头字段" }
         p++ // TP-PID
         val dcs = tpdu[p++].toInt() and 0xFF
-        val timestamp = if (p + 7 <= tpdu.size) decodeScts(tpdu, p) else ""
+        val timestamp = decodeScts(tpdu, p)
         p += 7
 
-        val udl = if (p < tpdu.size) tpdu[p++].toInt() and 0xFF else 0
-        val udBytes = if (p <= tpdu.size) tpdu.copyOfRange(p, tpdu.size) else ByteArray(0)
+        val udl = tpdu[p++].toInt() and 0xFF
+        val udBytes = tpdu.copyOfRange(p, tpdu.size)
+
+        if (hasUdh) {
+            require(udBytes.isNotEmpty()) { "声明包含 UDH 但 TP-UD 为空" }
+            val udhl = udBytes[0].toInt() and 0xFF
+            require(1 + udhl <= udBytes.size) { "UDH 截短: 声明 ${1 + udhl}B 但 TP-UD 仅 ${udBytes.size}B" }
+        }
 
         val concat = if (hasUdh) parseConcatFromUdh(udBytes) else null
         val text = decodeUserData(udBytes, udl, dcs, hasUdh)
@@ -234,25 +255,90 @@ object Sms3gppCodec {
 
         return when (alphabet) {
             2 -> {
-                val udhSkip = if (hasUdh && ud.isNotEmpty()) 1 + (ud[0].toInt() and 0xFF) else 0
-                val end = minOf(udl, ud.size)
-                if (udhSkip >= end) "" else String(ud.copyOfRange(udhSkip, end), Charsets.UTF_16BE)
+                require(udl <= ud.size) { "UCS-2 TP-UD 截短: 声明 ${udl}B 但实际 ${ud.size}B" }
+                val udhSkip = if (hasUdh) 1 + (ud[0].toInt() and 0xFF) else 0
+                require(udhSkip <= udl) { "UCS-2 UDH 长度 ($udhSkip) 超过 TP-UDL ($udl)" }
+                val textLen = udl - udhSkip
+                require(textLen % 2 == 0) { "UCS-2 正文字节数为奇数: ${textLen}B" }
+                if (textLen == 0) {
+                    ""
+                } else {
+                    decodeStrictUtf16Be(ud, udhSkip, textLen)
+                }
             }
             1 -> {
-                val udhSkip = if (hasUdh && ud.isNotEmpty()) 1 + (ud[0].toInt() and 0xFF) else 0
-                val end = minOf(udl, ud.size)
-                if (udhSkip >= end) "" else String(ud.copyOfRange(udhSkip, end), Charsets.UTF_8)
+                require(udl <= ud.size) { "8-bit TP-UD 截短: 声明 ${udl}B 但实际 ${ud.size}B" }
+                val udhSkip = if (hasUdh) 1 + (ud[0].toInt() and 0xFF) else 0
+                require(udhSkip <= udl) { "8-bit UDH 长度 ($udhSkip) 超过 TP-UDL ($udl)" }
+                if (udhSkip == udl) "" else String(ud.copyOfRange(udhSkip, udl), Charsets.UTF_8)
             }
             else -> {
-                val skipSeptets = if (hasUdh && ud.isNotEmpty()) {
+                val requiredOctets = (udl * 7 + 7) / 8
+                require(ud.size >= requiredOctets) {
+                    "GSM-7 TP-UD 截短: udl=$udl 需要 ${requiredOctets}B 但实际 ${ud.size}B"
+                }
+                val skipSeptets = if (hasUdh) {
                     val udhOctets = 1 + (ud[0].toInt() and 0xFF)
                     ((udhOctets * 8) + 6) / 7
                 } else {
                     0
                 }
+                require(skipSeptets <= udl) { "GSM-7 UDH 占 $skipSeptets septets 超过 TP-UDL ($udl)" }
                 decodeGsm7Bit(ud, 0, udl, skipSeptets)
             }
         }
+    }
+
+    private fun decodeStrictUtf16Be(data: ByteArray, offset: Int, length: Int): String {
+        val decoder = Charsets.UTF_16BE.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val decoded = decoder.decode(ByteBuffer.wrap(data, offset, length)).toString()
+        // 额外显式校验不存在孤立高低代理码元
+        var i = 0
+        while (i < decoded.length) {
+            val ch = decoded[i]
+            if (Character.isHighSurrogate(ch)) {
+                require(i + 1 < decoded.length && Character.isLowSurrogate(decoded[i + 1])) {
+                    "非法 UTF-16BE 序列: 孤立高代理码元"
+                }
+                i += 2
+            } else {
+                require(!Character.isLowSurrogate(ch)) {
+                    "非法 UTF-16BE 序列: 孤立低代理码元"
+                }
+                i++
+            }
+        }
+        return decoded
+    }
+
+    /**
+     * 按 Unicode 码点切分 UCS-2 (UTF-16BE) 长短信，保证每个分片 <= maxBytesPerPart 且不拆分代理对 (emoji)
+     */
+    internal fun splitUcs2ByCodePoints(text: String, maxBytesPerPart: Int = 134): List<ByteArray> {
+        require(maxBytesPerPart >= 4 && maxBytesPerPart % 2 == 0) { "非法的 UCS-2 分片上限: $maxBytesPerPart" }
+        val parts = mutableListOf<ByteArray>()
+        val sb = StringBuilder()
+        var currentBytes = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val cpBytes = charCount * 2
+            if (currentBytes + cpBytes > maxBytesPerPart && sb.isNotEmpty()) {
+                parts.add(sb.toString().toByteArray(Charsets.UTF_16BE))
+                sb.setLength(0)
+                currentBytes = 0
+            }
+            sb.append(text, i, i + charCount)
+            currentBytes += cpBytes
+            i += charCount
+        }
+        if (sb.isNotEmpty()) {
+            parts.add(sb.toString().toByteArray(Charsets.UTF_16BE))
+        }
+        return parts
     }
 
     private fun writeSubmitHeader(out: ByteArrayOutputStream, hasUdh: Boolean, tpMr: Int, destNumber: String) {
