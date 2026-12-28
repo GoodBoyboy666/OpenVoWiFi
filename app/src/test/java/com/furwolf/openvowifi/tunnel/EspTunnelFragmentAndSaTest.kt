@@ -171,11 +171,11 @@ class EspTunnelFragmentAndSaTest {
             val frag2 = buildIpv4Packet(srcIp, dstIp, proto = 50, id = 0x4242, fragOffsetBytes = splitAt, moreFragments = false, payload = fullEsp.copyOfRange(splitAt, fullEsp.size))
 
             // 乱序 + 重复分片：先喂 frag2，再重复喂 frag2，最后喂 frag1
-            tunnel.handleInnerIpPacket(frag2, nowMs = 1_100L)
+            tunnel.handleInnerIpPacket(frag2, nowNanos = 1_100_000_000L)
             assertNull(receivedSip.get())
-            tunnel.handleInnerIpPacket(frag2, nowMs = 1_110L)
+            tunnel.handleInnerIpPacket(frag2, nowNanos = 1_110_000_000L)
             assertNull(receivedSip.get())
-            tunnel.handleInnerIpPacket(frag1, nowMs = 1_120L)
+            tunnel.handleInnerIpPacket(frag1, nowNanos = 1_120_000_000L)
 
             assertNotNull(receivedSip.get())
             assertArrayEquals(largeInvite, receivedSip.get())
@@ -193,25 +193,25 @@ class EspTunnelFragmentAndSaTest {
         // 1. 错位重叠分片 -> 清空队列
         val f1 = buildIpv4Packet(src, dst, proto = 17, id = 1, fragOffsetBytes = 0, moreFragments = true, payload = ByteArray(16) { 1 })
         val overlap = buildIpv4Packet(src, dst, proto = 17, id = 1, fragOffsetBytes = 8, moreFragments = false, payload = ByteArray(16) { 2 })
-        assertNull(reassembler.process(f1, nowMs = 100L))
+        assertNull(reassembler.process(f1, nowNanos = 100_000_000L))
         assertEquals(1, reassembler.activeEntryCount())
-        assertNull(reassembler.process(overlap, nowMs = 110L))
+        assertNull(reassembler.process(overlap, nowNanos = 110_000_000L))
         assertEquals(0, reassembler.activeEntryCount())
 
         // 2. 总长冲突 -> 清空队列
         val tail1 = buildIpv4Packet(src, dst, proto = 17, id = 2, fragOffsetBytes = 16, moreFragments = false, payload = ByteArray(8) { 3 })
         val tailConflict = buildIpv4Packet(src, dst, proto = 17, id = 2, fragOffsetBytes = 24, moreFragments = false, payload = ByteArray(8) { 4 })
-        assertNull(reassembler.process(tail1, nowMs = 200L))
+        assertNull(reassembler.process(tail1, nowNanos = 200_000_000L))
         assertEquals(1, reassembler.activeEntryCount())
-        assertNull(reassembler.process(tailConflict, nowMs = 210L))
+        assertNull(reassembler.process(tailConflict, nowNanos = 210_000_000L))
         assertEquals(0, reassembler.activeEntryCount())
 
         // 3. 超时自动清理
         val stale = buildIpv4Packet(src, dst, proto = 17, id = 3, fragOffsetBytes = 0, moreFragments = true, payload = ByteArray(16) { 5 })
-        assertNull(reassembler.process(stale, nowMs = 300L))
+        assertNull(reassembler.process(stale, nowNanos = 300_000_000L))
         assertEquals(1, reassembler.activeEntryCount())
         val unfragmented = buildIpv4Packet(src, dst, proto = 17, id = 4, fragOffsetBytes = 0, moreFragments = false, payload = ByteArray(8) { 9 })
-        assertNotNull(reassembler.process(unfragmented, nowMs = 2_000L))
+        assertNotNull(reassembler.process(unfragmented, nowNanos = 2_000_000_000L))
         assertEquals(0, reassembler.activeEntryCount())
     }
 
@@ -225,8 +225,8 @@ class EspTunnelFragmentAndSaTest {
         val f1 = buildIpv6Fragment(src, dst, innerProto = 50, id = 99, fragOffsetBytes = 0, moreFragments = true, payload = payload.copyOfRange(0, 24))
         val f2 = buildIpv6Fragment(src, dst, innerProto = 50, id = 99, fragOffsetBytes = 24, moreFragments = false, payload = payload.copyOfRange(24, 40))
 
-        assertNull(reassembler.process(f1, nowMs = 100L))
-        val assembled = reassembler.process(f2, nowMs = 120L)
+        assertNull(reassembler.process(f1, nowNanos = 100_000_000L))
+        val assembled = reassembler.process(f2, nowNanos = 120_000_000L)
         assertNotNull(assembled)
         assertEquals(6, assembled!!.version)
         assertEquals(50, assembled.protocol)
@@ -277,14 +277,8 @@ class EspTunnelFragmentAndSaTest {
             assertNotNull(decNew)
             assertArrayEquals(payloadNew, decNew!!.second)
 
-            // 超过过渡期（t=13000ms > 12000ms）：旧 SA 失效，新 SA 仍正常
-            var oldFailed = false
-            try {
-                tunnel.unwrapInboundInnerSipEsp(espOld, nowMs = 13_000L)
-            } catch (_: SecurityException) {
-                oldFailed = true
-            }
-            assertTrue("过渡期结束后旧 SA 应失效", oldFailed)
+            // 超过过渡期（t=13000ms > 12000ms）：旧 SA 失效（SPI 不匹配返回 null），新 SA 仍正常
+            assertNull("过渡期结束后旧 SA 应失效", tunnel.unwrapInboundInnerSipEsp(espOld, nowMs = 13_000L))
             assertArrayEquals(payloadNew, tunnel.unwrapInboundInnerSipEsp(espNew, nowMs = 13_000L)!!.second)
         } finally {
             tunnel.close()
@@ -295,39 +289,55 @@ class EspTunnelFragmentAndSaTest {
     fun tunnelBrokenDetection_classifiesFatalSocketErrorsAndConsecutiveIoErrors() {
         assertTrue(EspTunnel.shouldNotifyTunnelBroken(SocketException("Socket closed"), socketClosed = false, consecutiveIoErrors = 1))
         assertTrue(EspTunnel.shouldNotifyTunnelBroken(SocketException("recvfrom failed: EBADF"), socketClosed = false, consecutiveIoErrors = 1))
+        assertTrue(EspTunnel.shouldNotifyTunnelBroken(SocketException("recvfrom failed: ECONNABORTED"), socketClosed = false, consecutiveIoErrors = 1))
         assertTrue(EspTunnel.shouldNotifyTunnelBroken(IOException("any"), socketClosed = true, consecutiveIoErrors = 1))
 
-        // 单次瞬时 ECONNABORTED / IOException 不误杀，连续 3 次立刻触发断线回调
-        val econn = SocketException("recvfrom failed: ECONNABORTED")
-        assertFalse(EspTunnel.shouldNotifyTunnelBroken(econn, socketClosed = false, consecutiveIoErrors = 1))
-        assertFalse(EspTunnel.shouldNotifyTunnelBroken(econn, socketClosed = false, consecutiveIoErrors = 2))
-        assertTrue(EspTunnel.shouldNotifyTunnelBroken(econn, socketClosed = false, consecutiveIoErrors = 3))
+        // 瞬时通用 IOException 容忍前 2 次，连续 3 次立刻触发断线回调
+        val transient = IOException("temporary recv glitch")
+        assertFalse(EspTunnel.shouldNotifyTunnelBroken(transient, socketClosed = false, consecutiveIoErrors = 1))
+        assertFalse(EspTunnel.shouldNotifyTunnelBroken(transient, socketClosed = false, consecutiveIoErrors = 2))
+        assertTrue(EspTunnel.shouldNotifyTunnelBroken(transient, socketClosed = false, consecutiveIoErrors = 3))
     }
 
     @Test
-    fun incomingIkeDelete_triggersOnTunnelBrokenCallback() {
+    fun incomingIkeDelete_ignoresPlaintextAndDetectsNotifyPlusDeleteChain() {
         val peerSocket = DatagramSocket()
         val (tunnel, serverSendKeys) = createDummyTunnel(peerPort = peerSocket.localPort)
         try {
             val brokenReason = AtomicReference<String?>(null)
             tunnel.onTunnelBroken = { brokenReason.set(it) }
 
-            // 构造服务端下发的加密 INFORMATIONAL DELETE (Protocol=IKE(1))
-            val delBody = byteArrayOf(1, 0, 0, 0)
-            val innerPl = byteArrayOf(0, 0, 0, 8) + delBody
+            // 1. 未加密明文 INFORMATIONAL DELETE -> 必须忽略，不触发断线
+            val plainDel = ByteArray(36)
+            IkeCrypto.writeIkeHeader(
+                plainDel,
+                byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8),
+                byteArrayOf(8, 7, 6, 5, 4, 3, 2, 1),
+                nextPayload = 42,
+                exchangeType = 37,
+                flags = 0x00,
+                messageId = 1,
+                totalLength = 36
+            )
+            tunnel.handleIncomingIkeControl(plainDel)
+            assertNull("未加密明文 DELETE 不应触发断线", brokenReason.get())
+
+            // 2. 加密 INFORMATIONAL 含 Notify(41) + DELETE(42, proto=3 ESP) 载荷链 -> 必须检测并触发 onTunnelBroken
+            val notifyPl = byteArrayOf(42, 0, 0, 8, 0, 0, 0, 0)
+            val deletePl = byteArrayOf(0, 0, 0, 8, 3, 0, 0, 0)
             val delIkePkt = IkeCrypto.buildEncryptedIkeMessage(
                 keys = serverSendKeys,
                 spiI = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8),
                 spiR = byteArrayOf(8, 7, 6, 5, 4, 3, 2, 1),
                 exchangeType = 37,
-                flags = 0x00, // Responder-initiated request
-                messageId = 1,
-                firstInnerPayloadType = 42, // PL_DELETE
-                innerPlaintext = innerPl
+                flags = 0x00,
+                messageId = 2,
+                firstInnerPayloadType = 41, // PL_NOTIFY -> PL_DELETE
+                innerPlaintext = notifyPl + deletePl
             )
 
             tunnel.handleIncomingIkeControl(delIkePkt)
-            assertNotNull("收到服务端 DELETE 必须触发 onTunnelBroken", brokenReason.get())
+            assertNotNull("收到加密 DELETE 必须触发 onTunnelBroken", brokenReason.get())
             assertTrue(brokenReason.get()!!.contains("DELETE"))
         } finally {
             tunnel.close()

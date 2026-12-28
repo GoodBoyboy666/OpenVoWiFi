@@ -88,6 +88,7 @@ class ImsSipCallAndSmsSignalingTest {
             sip.markRegisteredForTest(true)
             sip.sipTimerT1Ms = 40L
             sip.sipTimerT2Ms = 160L
+            sip.incomingAckTimeoutMs = 2000L
 
             peerSocket.soTimeout = 100
             rxThread = Thread({
@@ -249,9 +250,10 @@ class ImsSipCallAndSmsSignalingTest {
             Thread.sleep(80)
             assertFalse("收到首个 1xx 前不应提前发 CANCEL", h.sentSipMessages.any { it.startsWith("CANCEL ") })
 
-            // 随后收到 180 Ringing -> 应立即补发 CANCEL
+            // 随后收到带 Record-Route 的 180 Ringing -> 应立即补发 CANCEL，且 CANCEL 须保留初始 inviteRoutes
             val ringing = ("SIP/2.0 180 Ringing\r\n" +
                 "Via: SIP/2.0/UDP 10.0.0.2:31000;branch=z9hG4bK-x\r\n" +
+                "Record-Route: <sip:extra-proxy.ims.example;lr>\r\n" +
                 "From: <sip:user@ims.example>;tag=a\r\n" +
                 "To: <sip:+447700900002@ims.example>;tag=peer180\r\n" +
                 "Call-ID: $callId\r\n" +
@@ -259,7 +261,9 @@ class ImsSipCallAndSmsSignalingTest {
                 "Content-Length: 0\r\n\r\n").toByteArray(Charsets.UTF_8)
             h.sip.handleSipPacket(ringing, null, 5060, 31000, false)
             val after180 = h.waitForMessages(1)
-            assertTrue("收到首个 1xx 后应立即补发 CANCEL，实际=$after180", after180.any { it.startsWith("CANCEL ") })
+            val cancelMsg = after180.firstOrNull { it.startsWith("CANCEL ") }
+            assertNotNull("收到首个 1xx 后应立即补发 CANCEL，实际=$after180", cancelMsg)
+            assertFalse("CANCEL 不应混入 180 的 Record-Route", cancelMsg!!.contains("extra-proxy.ims.example"))
         }
     }
 
@@ -365,11 +369,43 @@ class ImsSipCallAndSmsSignalingTest {
     }
 
     @Test
-    fun retryAndReconnectBackoffSchedules_respectBounds() {
-        val delays = ImsSipClient.computeReRegisterRetryDelaysMs(remainingLeaseMs = 40_000L)
-        assertTrue(delays.isNotEmpty())
-        assertTrue(delays.sum() <= 35_000L)
+    fun incomingCall200OkAckTimeout_automaticallyTerminatesCallAndSendsBye() {
+        LoopbackSipHarness().use { h ->
+            h.sip.incomingAckTimeoutMs = 150L
+            val inv = buildIncomingInvite("call-ack-timeout", cseq = 1)
+            h.sip.handleSipPacket(inv, null, 5060, 31001, false)
+            h.waitForMessages(2)
+            h.sentSipMessages.clear()
 
+            assertTrue(h.sip.answerIncomingCall(expectedCallId = "call-ack-timeout") { null })
+            val deadline = System.currentTimeMillis() + 800L
+            while (System.currentTimeMillis() < deadline && h.sip.getActiveCallInfo() != null) {
+                Thread.sleep(15)
+            }
+            assertEquals("ACK 超时后应自动清空活跃通话释放麦克风", null, h.sip.getActiveCallInfo())
+            val sent = h.waitForMessages(2, timeoutMs = 400L)
+            assertTrue("ACK 超时终止应发送 BYE，实际=$sent", sent.any { it.startsWith("BYE ") })
+        }
+    }
+
+    @Test
+    fun closeDuringActiveCall_stillTransmitsByeBeforeShuttingDownTxExecutor() {
+        LoopbackSipHarness().use { h ->
+            val inv = buildIncomingInvite("call-close-bye", cseq = 1)
+            h.sip.handleSipPacket(inv, null, 5060, 31001, false)
+            h.waitForMessages(2)
+            assertTrue(h.sip.answerIncomingCall(expectedCallId = "call-close-bye") { null })
+            h.waitForMessages(3)
+            h.sentSipMessages.clear()
+
+            h.sip.close()
+            val sent = h.waitForMessages(1, timeoutMs = 500L)
+            assertTrue("close() 期间必须先发出 BYE 再关闭执行器，实际=$sent", sent.any { it.startsWith("BYE ") })
+        }
+    }
+
+    @Test
+    fun reconnectBackoffSchedule_respectsBounds() {
         assertEquals(3L, VoWiFiForegroundService.computeReconnectBackoffSec(1))
         assertEquals(6L, VoWiFiForegroundService.computeReconnectBackoffSec(2))
         assertEquals(12L, VoWiFiForegroundService.computeReconnectBackoffSec(3))

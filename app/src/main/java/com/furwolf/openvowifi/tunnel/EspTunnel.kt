@@ -11,7 +11,6 @@ import java.net.DatagramPacket
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
-import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -61,15 +60,16 @@ class EspTunnel(
     companion object {
         const val INNER_SA_GRACE_MS = 10_000L
         const val MAX_CONSECUTIVE_RX_IO_ERRORS = 3
-        const val RX_IO_ERROR_WINDOW_MS = 10_000L
+
+        private val FATAL_SOCKET_ERROR_MARKERS = listOf(
+            "ECONNABORTED", "EBADF", "Socket closed", "ENOTCONN",
+            "ENETDOWN", "ENETUNREACH", "EHOSTUNREACH"
+        )
 
         internal fun isImmediateFatalSocketError(e: Throwable, socketClosed: Boolean): Boolean {
             if (socketClosed) return true
-            val msg = e.message?.lowercase() ?: ""
-            return msg.contains("socket closed") ||
-                msg.contains("socket is closed") ||
-                msg.contains("ebadf") ||
-                msg.contains("bad file descriptor")
+            val msg = e.message.orEmpty()
+            return FATAL_SOCKET_ERROR_MARKERS.any { msg.contains(it, ignoreCase = true) }
         }
 
         internal fun shouldNotifyTunnelBroken(
@@ -82,7 +82,7 @@ class EspTunnel(
         }
 
         /**
-         * 解析 IKEv2 INFORMATIONAL 明文载荷链，若包含 DELETE (Payload 42) 则返回被删协议号 (1=IKE, 3=ESP)
+         * 遍历 IKEv2 INFORMATIONAL 解密后的载荷链，若包含 DELETE (Payload 42) 则返回被删协议号 (1=IKE, 3=ESP)
          */
         internal fun findDeleteProtocolInInformational(firstInnerType: Int, plain: ByteArray): Int? {
             var curType = firstInnerType
@@ -92,8 +92,7 @@ class EspTunnel(
                 val len = ((plain[pos + 2].toInt() and 0xFF) shl 8) or (plain[pos + 3].toInt() and 0xFF)
                 if (len < 4 || pos + len > plain.size) break
                 if (curType == 42) {
-                    val proto = if (len >= 5) plain[pos + 4].toInt() and 0xFF else 1
-                    return proto
+                    return if (len >= 5) plain[pos + 4].toInt() and 0xFF else 1
                 }
                 pos += len
                 curType = nextType
@@ -103,45 +102,48 @@ class EspTunnel(
     }
 
     private val innerSaLock = Any()
-    @Volatile
-    private var currentInnerSipSa: InnerSipIpsecSa? = null
-    private var previousInnerSipSa: InnerSipIpsecSa? = null
-    private var previousInnerSaExpiresAtMs: Long = 0L
+    @Volatile private var currentInnerSipSa: InnerSipIpsecSa? = null
+    @Volatile private var previousInnerSipSa: InnerSipIpsecSa? = null
+    @Volatile private var previousInnerSipSaExpiresAtMs = 0L
 
     var innerSipSa: InnerSipIpsecSa?
         get() = currentInnerSipSa
         set(value) {
-            if (value == null) {
-                clearInnerSipSa()
-            } else {
-                installInnerSipSa(value)
-            }
+            if (value == null) clearInnerSipSa() else installInnerSipSa(value)
         }
 
     fun installInnerSipSa(
         sa: InnerSipIpsecSa,
         nowMs: Long = System.currentTimeMillis(),
         graceMs: Long = INNER_SA_GRACE_MS
-    ) {
-        synchronized(innerSaLock) {
-            val prev = currentInnerSipSa
-            if (prev != null && prev !== sa) {
-                previousInnerSipSa = prev
-                previousInnerSaExpiresAtMs = nowMs + graceMs
-            }
-            currentInnerSipSa = sa
+    ) = synchronized(innerSaLock) {
+        val current = currentInnerSipSa
+        if (current != null && current !== sa) {
+            previousInnerSipSa = current
+            previousInnerSipSaExpiresAtMs = nowMs + graceMs
         }
+        currentInnerSipSa = sa
     }
 
-    fun clearInnerSipSa() {
-        synchronized(innerSaLock) {
-            currentInnerSipSa = null
+    fun clearInnerSipSa() = synchronized(innerSaLock) {
+        currentInnerSipSa = null
+        previousInnerSipSa = null
+        previousInnerSipSaExpiresAtMs = 0L
+    }
+
+    private fun resolveInboundInnerSipSas(
+        inSpi: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<InnerSipIpsecSa> = synchronized(innerSaLock) {
+        if (previousInnerSipSa != null && nowMs >= previousInnerSipSaExpiresAtMs) {
             previousInnerSipSa = null
-            previousInnerSaExpiresAtMs = 0L
+            previousInnerSipSaExpiresAtMs = 0L
         }
+        fun InnerSipIpsecSa.matches() = inSpi == clientSpiC || inSpi == clientSpiS
+        listOfNotNull(currentInnerSipSa, previousInnerSipSa).filter { it.matches() }
     }
 
-    internal val ipReassembler = InnerIpFragmentReassembler()
+    @Volatile var onTunnelBroken: ((reason: String) -> Unit)? = null
 
     @Volatile
     var onUdpReceived: ((srcPort: Int, dstPort: Int, payload: ByteArray, viaInnerIpsec: Boolean) -> Unit)? = null
@@ -149,8 +151,7 @@ class EspTunnel(
     @Volatile
     var onTcpStreamData: ((conn: TcpConn, data: ByteArray) -> Unit)? = null
 
-    @Volatile
-    var onTunnelBroken: ((reason: String) -> Unit)? = null
+    @Volatile var onTcpClosed: ((conn: TcpConn) -> Unit)? = null
 
     // 按目标本地端口分发 RTP / RTCP 媒体 UDP（直接走外层 ESP 隧道，不经过内层 SIP IPsec）
     private val mediaUdpListeners = ConcurrentHashMap<Int, (srcIp: InetAddress, srcPort: Int, payload: ByteArray) -> Unit>()
@@ -164,7 +165,7 @@ class EspTunnel(
     }
 
     private val running = AtomicBoolean(false)
-    private val closedByUser = AtomicBoolean(false)
+    private val userClosing = AtomicBoolean(false)
     private val brokenNotified = AtomicBoolean(false)
     private val outerOutSeq = AtomicInteger(0)
     private val ip4IdCounter = AtomicInteger(1000)
@@ -218,36 +219,40 @@ class EspTunnel(
         log("    ESP 底层参数: ePDG=${live.remoteAddr.hostAddress}:${live.remotePort}, nonEspMarker=${live.useNonEspMarkerForIke}, Child=${live.childKeys.suite}")
 
         rxThread = Thread({
-            val buf = ByteArray(8192)
+            val buf = ByteArray(65535)
             var consecutiveIoErrors = 0
-            var lastIoErrorMs = 0L
             while (running.get()) {
+                fragments.evictExpired()
+                val dp = DatagramPacket(buf, buf.size)
                 try {
-                    val dp = DatagramPacket(buf, buf.size)
                     live.socket.receive(dp)
                     consecutiveIoErrors = 0
-                    val pkt = buf.copyOfRange(0, dp.length)
-                    handleIncomingWirePacket(pkt)
                 } catch (_: SocketTimeoutException) {
-                    // 正常轮询
-                } catch (e: Throwable) {
-                    if (!running.get() || closedByUser.get()) break
-                    val now = System.currentTimeMillis()
-                    if (e is IOException) {
-                        consecutiveIoErrors = if (now - lastIoErrorMs <= RX_IO_ERROR_WINDOW_MS) {
-                            consecutiveIoErrors + 1
-                        } else {
-                            1
-                        }
-                        lastIoErrorMs = now
-                    }
-                    log("⚠️ ESP 接收循环异常 (#$consecutiveIoErrors): ${e.javaClass.simpleName}: ${e.message}")
-                    if (shouldNotifyTunnelBroken(e, live.socket.isClosed, consecutiveIoErrors)) {
-                        notifyTunnelBroken("ESP Socket 异常: ${e.javaClass.simpleName}: ${e.message}")
+                    continue
+                } catch (e: IOException) {
+                    if (!running.get() || userClosing.get()) break
+                    consecutiveIoErrors++
+                    if (isImmediateFatalSocketError(e, live.socket.isClosed)) {
+                        notifyTunnelBroken("底层 UDP Socket 异常断开: ${e.message}")
                         break
                     }
-                    if (e is SocketException) {
-                        try { Thread.sleep(50) } catch (_: InterruptedException) { break }
+                    log("⚠️ UDP 接收异常 ($consecutiveIoErrors/$MAX_CONSECUTIVE_RX_IO_ERRORS): ${e.message}")
+                    if (shouldNotifyTunnelBroken(e, live.socket.isClosed, consecutiveIoErrors)) {
+                        notifyTunnelBroken("连续 $consecutiveIoErrors 次 UDP 接收异常: ${e.message}")
+                        break
+                    }
+                    try {
+                        Thread.sleep(100)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+                try {
+                    handleIncomingWirePacket(buf.copyOf(dp.length))
+                } catch (e: Throwable) {
+                    if (running.get()) {
+                        log("⚠️ ESP 接收循环异常: ${e.javaClass.simpleName}: ${e.message}")
                     }
                 }
             }
@@ -332,6 +337,7 @@ class EspTunnel(
         var localSeq: Long = (IkeCrypto.random.nextInt(0x3FFFFFFF) + 0x10000).toLong()
         var remoteSeq: Long = 0L
         val synLatch = CountDownLatch(1)
+        private val closed = AtomicBoolean(false)
         private val sendLock = Any()
 
         fun sendData(data: ByteArray) {
@@ -372,9 +378,16 @@ class EspTunnel(
             }
         }
 
-        override fun close() {
-            tcpConns.remove("$localPort:$remotePort")
-            if (connected && !resetOrClosed) {
+        override fun close() = terminate(sendFin = true)
+
+        internal fun terminate(sendFin: Boolean = false) {
+            if (!closed.compareAndSet(false, true)) return
+            tcpConns.remove("$localPort:$remotePort", this)
+            val shouldSendFin = sendFin && connected && !resetOrClosed
+            resetOrClosed = true
+            connected = false
+            synLatch.countDown()
+            if (shouldSendFin) {
                 try {
                     synchronized(sendLock) {
                         val tcp = buildTcpSegment(
@@ -392,18 +405,17 @@ class EspTunnel(
                 } catch (_: Throwable) {
                 }
             }
-            connected = false
-            resetOrClosed = true
+            runCatching { onTcpClosed?.invoke(this) }
         }
     }
 
     fun openTcp(localPort: Int, remotePort: Int, useInnerIpsec: Boolean, timeoutMs: Long = 4000): TcpConn? {
         val key = "$localPort:$remotePort"
-        tcpConns.remove(key)?.close()
         val conn = TcpConn(localPort, remotePort, useInnerIpsec)
-        tcpConns[key] = conn
+        tcpConns.put(key, conn)?.close()
 
         for (attempt in 1..2) {
+            if (conn.resetOrClosed) return null
             val syn = buildTcpSegment(
                 srcPort = localPort,
                 dstPort = remotePort,
@@ -415,13 +427,11 @@ class EspTunnel(
             )
             sendTransportPacket(nextHeader = 6, dstPort = remotePort, transportBytes = syn, useInnerIpsec = useInnerIpsec)
             if (conn.synLatch.await(timeoutMs / 2, TimeUnit.MILLISECONDS)) {
-                return if (conn.connected) conn else {
-                    tcpConns.remove(key)
-                    null
-                }
+                if (conn.connected && !conn.resetOrClosed && tcpConns[key] === conn) return conn
+                break
             }
         }
-        tcpConns.remove(key)
+        conn.terminate()
         return null
     }
 
@@ -431,7 +441,7 @@ class EspTunnel(
         transportBytes: ByteArray,
         useInnerIpsec: Boolean
     ) {
-        val sa = innerSipSa
+        val sa = currentInnerSipSa
         if (useInnerIpsec && sa != null) {
             val isToServerPortS = (dstPort == sa.serverPortS)
             val spi = if (isToServerPortS) sa.serverSpiS else sa.serverSpiC
@@ -489,22 +499,6 @@ class EspTunnel(
         handleInnerIpPacket(innerIp)
     }
 
-    private fun notifyTunnelBroken(reason: String) {
-        if (closedByUser.get() || !brokenNotified.compareAndSet(false, true)) return
-        running.set(false)
-        keepaliveThread?.interrupt()
-        tcpConns.values.toList().forEach {
-            it.connected = false
-            it.resetOrClosed = true
-            it.synLatch.countDown()
-        }
-        tcpConns.clear()
-        ipReassembler.clear()
-        clearInnerSipSa()
-        try { live.socket.close() } catch (_: Throwable) {}
-        onTunnelBroken?.invoke(reason)
-    }
-
     internal fun handleIncomingIkeControl(ikePkt: ByteArray) {
         if (ikePkt.size < 28) return
         val nextPl = ikePkt[16].toInt() and 0xFF
@@ -513,14 +507,15 @@ class EspTunnel(
         val msgId = readInt32(ikePkt, 20)
 
         if (exchType == 37 && (flags and 0x20) == 0) {
+            if (nextPl != 46) {
+                log("⚠️ 忽略未加密的 IKEv2 INFORMATIONAL 控制报文 (nextPl=$nextPl)")
+                return
+            }
+            var deletedProto: Int? = null
             try {
-                if (nextPl != 46) {
-                    log("⚠️ 忽略未加密的 IKEv2 INFORMATIONAL 控制报文 (nextPl=$nextPl)")
-                    return
-                }
                 val plain = IkeCrypto.decryptSkOrSkfPayload(live.ikeKeys, ikePkt, 32)
                 val firstInner = ikePkt[28].toInt() and 0xFF
-                val deletedProto = findDeleteProtocolInInformational(firstInner, plain)
+                deletedProto = findDeleteProtocolInInformational(firstInner, plain)
                 if (deletedProto != null) {
                     log("⚠️ 收到 ePDG 发来的 DELETE (proto=$deletedProto)，隧道被服务端关闭")
                 } else if (plain.isEmpty() || firstInner == 0) {
@@ -541,26 +536,26 @@ class EspTunnel(
                 } else {
                     resp
                 }
-                try {
-                    sendRawWire(wire)
-                } catch (_: Throwable) {
-                }
-                if (deletedProto != null) {
-                    notifyTunnelBroken("收到 ePDG 下发的 IKE DELETE (proto=$deletedProto)")
-                }
+                sendRawWire(wire)
             } catch (e: Throwable) {
-                log("⚠️ 处理 IKEv2 控制报文失败: ${e.message}")
+                log("⚠️ 处理 IKEv2 INFORMATIONAL 失败: ${e.message}")
+            } finally {
+                if (deletedProto != null) {
+                    notifyTunnelBroken("收到 ePDG DELETE (proto=$deletedProto)，隧道已被服务端关闭")
+                }
             }
         }
     }
 
-    internal fun handleInnerIpPacket(ipPkt: ByteArray, nowMs: Long = System.currentTimeMillis()) {
-        val reassembled = ipReassembler.process(ipPkt, nowMs) ?: return
+    internal val fragments = InnerIpFragmentReassembler()
+
+    internal fun handleInnerIpPacket(ipPkt: ByteArray, nowNanos: Long = System.nanoTime()) {
+        val reassembled = fragments.process(ipPkt, nowNanos) ?: return
         val version = reassembled.version
         val proto = reassembled.protocol
         val srcAddr = reassembled.srcAddr
-        val srcText = srcAddr.hostAddress ?: "?"
         val ipPayload = reassembled.payload
+        val srcText = srcAddr.hostAddress ?: "?"
 
         when (proto) {
             1, 58 -> {
@@ -576,65 +571,43 @@ class EspTunnel(
             17 -> deliverUdp(srcAddr, ipPayload, viaInnerIpsec = false)
             6 -> deliverTcp(ipPayload, viaInnerIpsec = false)
             50 -> {
-                try {
-                    val (innerNext, innerData) = unwrapInboundInnerSipEsp(ipPayload, nowMs) ?: run {
-                        log("    [RX] 收到内层 ESP 包但无匹配 innerSipSa (${ipPayload.size}B)")
-                        return
-                    }
-                    when (innerNext) {
-                        17 -> deliverUdp(srcAddr, innerData, viaInnerIpsec = true)
-                        6 -> deliverTcp(innerData, viaInnerIpsec = true)
-                        else -> log("    [RX] 内层 ESP 解密成功但 nextHdr=$innerNext")
-                    }
-                } catch (e: Throwable) {
-                    log("⚠️ 内层 SIP IPsec 解密失败: ${e.javaClass.simpleName}: ${e.message}")
+                if (ipPayload.size < 8) return
+                val (innerNext, innerData) = try {
+                    unwrapInboundInnerSipEsp(ipPayload) ?: return
+                } catch (error: Throwable) {
+                    log("⚠️ 内层 SIP IPsec 解密失败: ${error.javaClass.simpleName}: ${error.message}")
+                    return
+                }
+                when (innerNext) {
+                    17 -> deliverUdp(srcAddr, innerData, viaInnerIpsec = true)
+                    6 -> deliverTcp(innerData, viaInnerIpsec = true)
+                    else -> log("    [RX] 内层 ESP 解密成功但 nextHdr=$innerNext")
                 }
             }
             else -> log("    [RX] 内层 IPv$version from $srcText proto=$proto (${ipPayload.size}B)")
         }
     }
 
-    /**
-     * 入站内层 SIP ESP 按 SPI 匹配新旧两代 SA（旧 SA 保留过渡期以平滑接住在途包）
-     */
-    internal fun unwrapInboundInnerSipEsp(esp: ByteArray, nowMs: Long = System.currentTimeMillis()): Pair<Int, ByteArray>? {
-        if (esp.size < 4) throw IllegalArgumentException("内层 SIP ESP 包过短")
-        val inSpi = readInt32(esp, 0).toLong() and 0xFFFFFFFFL
-
-        val candidates = ArrayList<InnerSipIpsecSa>(2)
-        synchronized(innerSaLock) {
-            val prev = previousInnerSipSa
-            if (prev != null && nowMs > previousInnerSaExpiresAtMs) {
-                previousInnerSipSa = null
-                previousInnerSaExpiresAtMs = 0L
-            }
-            val cur = currentInnerSipSa
-            val activePrev = previousInnerSipSa
-            if (cur == null && activePrev == null) return null
-
-            // 优先匹配精确 SPI（新 SA 优先，其次过渡期旧 SA）
-            if (cur != null && (inSpi == cur.clientSpiC || inSpi == cur.clientSpiS)) {
-                candidates.add(cur)
-            }
-            if (activePrev != null && (inSpi == activePrev.clientSpiC || inSpi == activePrev.clientSpiS)) {
-                candidates.add(activePrev)
-            }
-            // 兜底：若运营商下发非预期 SPI 但当前仅有有效 SA，仍按新->旧尝试（保持向后兼容）
-            if (candidates.isEmpty()) {
-                if (cur != null) candidates.add(cur)
-                if (activePrev != null) candidates.add(activePrev)
-            }
+    internal fun unwrapInboundInnerSipEsp(
+        ipPayload: ByteArray,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<Int, ByteArray>? {
+        if (ipPayload.size < 8) return null
+        val inSpi = readInt32(ipPayload, 0).toLong() and 0xFFFFFFFFL
+        val candidates = resolveInboundInnerSipSas(inSpi, nowMs)
+        if (candidates.isEmpty()) {
+            log("⚠️ 内层 ESP SPI 不匹配: $inSpi")
+            return null
         }
-
         var lastError: Throwable? = null
         for (sa in candidates) {
             try {
-                return unwrapInnerSipEsp(sa, esp)
-            } catch (e: Throwable) {
-                lastError = e
+                return unwrapInnerSipEsp(sa, ipPayload)
+            } catch (error: Throwable) {
+                lastError = error
             }
         }
-        throw lastError ?: IllegalStateException("内层 SIP IPsec 无可用 SA")
+        throw lastError ?: IllegalStateException("内层 SIP IPsec 解密失败")
     }
 
     private fun deliverUdp(srcAddr: InetAddress, udpPkt: ByteArray, viaInnerIpsec: Boolean) {
@@ -675,7 +648,7 @@ class EspTunnel(
                     remoteSeq = (peerSeq + 1) and 0xFFFFFFFFL
                     connected = true
                 }
-                tcpConns[key] = inConn
+                if (tcpConns.putIfAbsent(key, inConn) != null) return
                 val synAck = buildTcpSegment(
                     srcPort = dstPort,
                     dstPort = srcPort,
@@ -694,10 +667,7 @@ class EspTunnel(
         // RST
         if ((flags and 0x04) != 0) {
             log("    [RX-TCP] 收到 RST ($srcPort -> $dstPort)")
-            conn.connected = false
-            conn.resetOrClosed = true
-            conn.synLatch.countDown()
-            tcpConns.remove(key)
+            conn.terminate()
             return
         }
 
@@ -729,10 +699,11 @@ class EspTunnel(
         // FIN
         if ((flags and 0x01) != 0) {
             conn.remoteSeq = (conn.remoteSeq + 1) and 0xFFFFFFFFL
-            conn.sendAck()
-            conn.resetOrClosed = true
-            conn.connected = false
-            tcpConns.remove(key)
+            try {
+                conn.sendAck()
+            } finally {
+                conn.terminate()
+            }
         }
     }
 
@@ -1074,18 +1045,32 @@ class EspTunnel(
         return (sum.inv() and 0xFFFF).toInt()
     }
 
+    private fun notifyTunnelBroken(reason: String) {
+        if (userClosing.get() || !brokenNotified.compareAndSet(false, true)) return
+        running.set(false)
+        keepaliveThread?.interrupt()
+        tcpConns.values.toList().forEach { it.terminate() }
+        fragments.clear()
+        clearInnerSipSa()
+        try { live.socket.close() } catch (_: Exception) {}
+        log("⚠️ $reason")
+        if (!userClosing.get()) onTunnelBroken?.invoke(reason)
+    }
+
     override fun close() {
-        closedByUser.set(true)
+        userClosing.set(true)
         if (!running.compareAndSet(true, false)) {
+            tcpConns.values.toList().forEach { it.terminate() }
+            fragments.clear()
+            clearInnerSipSa()
             try { live.socket.close() } catch (_: Throwable) {}
             return
         }
         tcpConns.values.toList().forEach { try { it.close() } catch (_: Throwable) {} }
-        tcpConns.clear()
-        ipReassembler.clear()
+        fragments.clear()
         clearInnerSipSa()
         try {
-            val delBody = byteArrayOf(1, 0, 0, 0)
+            val delPayload = byteArrayOf(0, 0, 0, 8, 1, 0, 0, 0)
             val delPkt = IkeCrypto.buildEncryptedIkeMessage(
                 keys = live.ikeKeys,
                 spiI = live.spiI,
@@ -1094,7 +1079,7 @@ class EspTunnel(
                 flags = 0x08,
                 messageId = nextIkeMsgId.getAndIncrement(),
                 firstInnerPayloadType = 42,
-                innerPlaintext = delBody
+                innerPlaintext = delPayload
             )
             val wire = if (live.useNonEspMarkerForIke) {
                 ByteArray(4 + delPkt.size).also { System.arraycopy(delPkt, 0, it, 4, delPkt.size) }

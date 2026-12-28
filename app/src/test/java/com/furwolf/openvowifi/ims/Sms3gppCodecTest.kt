@@ -42,7 +42,7 @@ class Sms3gppCodecTest {
     }
 
     @Test
-    fun decodeCorruptedOrTruncatedSmsDeliver_returnsDecodeError() {
+    fun decodeCorruptedOrTruncatedSmsDeliver_returnsMalformed() {
         // 1. 截短的 UCS-2 正文（声明 udl=10，但实际只给 6 字节）
         val truncatedUcs2 = buildMtSmsRpData(
             rpMr = 0x11,
@@ -51,8 +51,9 @@ class Sms3gppCodecTest {
             udBytes = "验证码".toByteArray(Charsets.UTF_16BE) // 6B
         )
         val res1 = Sms3gppCodec.decodeRpMessage(truncatedUcs2)
-        assertTrue("截短 UCS-2 应返回 DecodeError，实际=$res1", res1 is Sms3gppCodec.DecodedRpMessage.DecodeError)
-        assertEquals(0x11, (res1 as Sms3gppCodec.DecodedRpMessage.DecodeError).rpMsgRef)
+        assertTrue("截短 UCS-2 应返回 Malformed，实际=$res1", res1 is Sms3gppCodec.DecodedRpMessage.Malformed)
+        assertEquals(0x11, (res1 as Sms3gppCodec.DecodedRpMessage.Malformed).rpMsgRef)
+        assertEquals(96, res1.cause)
 
         // 2. 奇数字节的 UCS-2 正文
         val oddUcs2 = buildMtSmsRpData(
@@ -62,7 +63,7 @@ class Sms3gppCodecTest {
             udBytes = byteArrayOf(0x00, 0x41, 0x00, 0x42, 0x00)
         )
         val res2 = Sms3gppCodec.decodeRpMessage(oddUcs2)
-        assertTrue("奇数长度 UCS-2 应返回 DecodeError，实际=$res2", res2 is Sms3gppCodec.DecodedRpMessage.DecodeError)
+        assertTrue("奇数长度 UCS-2 应返回 Malformed，实际=$res2", res2 is Sms3gppCodec.DecodedRpMessage.Malformed)
 
         // 3. 孤立高代理码元（非法 UTF-16BE）
         val loneHighSurrogate = buildMtSmsRpData(
@@ -72,12 +73,12 @@ class Sms3gppCodecTest {
             udBytes = byteArrayOf(0x00, 0x41, 0xD8.toByte(), 0x3D)
         )
         val res3 = Sms3gppCodec.decodeRpMessage(loneHighSurrogate)
-        assertTrue("孤立高代理码元应返回 DecodeError，实际=$res3", res3 is Sms3gppCodec.DecodedRpMessage.DecodeError)
+        assertTrue("孤立高代理码元应返回 Malformed，实际=$res3", res3 is Sms3gppCodec.DecodedRpMessage.Malformed)
 
         // 4. RP-UD 长度越界截短
         val truncatedRp = truncatedUcs2.copyOfRange(0, truncatedUcs2.size - 4)
         val res4 = Sms3gppCodec.decodeRpMessage(truncatedRp)
-        assertTrue("RP-UD 截短应返回 DecodeError，实际=$res4", res4 is Sms3gppCodec.DecodedRpMessage.DecodeError)
+        assertTrue("RP-UD 截短应返回 Malformed，实际=$res4", res4 is Sms3gppCodec.DecodedRpMessage.Malformed)
 
         // 5. GSM-7 TP-UD 截短（声明 16 septets 需 14B，但只给 4B）
         val truncatedGsm7 = buildMtSmsRpData(
@@ -87,7 +88,19 @@ class Sms3gppCodecTest {
             udBytes = byteArrayOf(0x41, 0x42, 0x43, 0x44)
         )
         val res5 = Sms3gppCodec.decodeRpMessage(truncatedGsm7)
-        assertTrue("截短 GSM-7 应返回 DecodeError，实际=$res5", res5 is Sms3gppCodec.DecodedRpMessage.DecodeError)
+        assertTrue("截短 GSM-7 应返回 Malformed，实际=$res5", res5 is Sms3gppCodec.DecodedRpMessage.Malformed)
+
+        // 6. TP-MTI=2 (SMS-STATUS-REPORT) 不应误解析为普通短信或损坏短信，应返回 Unknown(102)
+        val statusReportTpdu = byteArrayOf(0x02, 0x01, 0x04, 0x81.toByte(), 0x21, 0x43)
+        val statusReportRp = ByteArrayOutputStream().apply {
+            write(0x01); write(0x15)
+            write(0x03); write(0x91); write(0x44); write(0x07)
+            write(0x00)
+            write(statusReportTpdu.size)
+            write(statusReportTpdu)
+        }.toByteArray()
+        val res6 = Sms3gppCodec.decodeRpMessage(statusReportRp)
+        assertTrue("SMS-STATUS-REPORT 应返回 Unknown(102)，实际=$res6", res6 is Sms3gppCodec.DecodedRpMessage.Unknown && res6.mti == 102)
     }
 
     @Test

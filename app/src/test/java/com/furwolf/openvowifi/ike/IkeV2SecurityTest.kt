@@ -156,4 +156,23 @@ class IkeV2SecurityTest {
         val badPkt = EapAkaCrypto.parseEap(tampered)
         assertFalse(EapAkaCrypto.verifyAtMac(badPkt, keys))
     }
+
+    @Test
+    fun parseChosenChildProposal_rejectsMissingIntegrityForCbc() {
+        // Proposal: protocol=3(ESP), spiSize=4, numTransforms=1 (AES-CBC-128, 无 INTEG)
+        val saNoInteg = byteArrayOf(
+            0, 0, 0, 24,
+            1, 3, 4, 1,
+            0x11, 0x22, 0x33, 0x44,
+            // Transform: Type=1(ENCR), ID=12(AES-CBC), KeyLen=128
+            0, 0, 0, 12, 1, 0, 0, 12, 0x80.toByte(), 14, 0, 128.toByte()
+        )
+        var rejected = false
+        try {
+            IkeV2EpdgClient().parseChosenChildProposal(saNoInteg)
+        } catch (_: IllegalArgumentException) {
+            rejected = true
+        }
+        assertTrue("非 AEAD 的 Child SA 缺少完整性算法时必须拒绝", rejected)
+    }
 }
