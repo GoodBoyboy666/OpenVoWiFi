@@ -8,11 +8,13 @@ import com.furwolf.openvowifi.sim.AkaAuthResult
 import com.furwolf.openvowifi.sim.OmapiUsimClient
 import com.furwolf.openvowifi.sim.SimProfileInfo
 import com.furwolf.openvowifi.tunnel.EspTunnel
+import com.furwolf.openvowifi.util.HexUtils
 
 import android.util.Base64
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -127,6 +129,9 @@ class ImsSipClient(
     private val regCallId = "${UUID.randomUUID().toString().replace("-", "").take(16)}@${tunnel.localIpText}"
     private val regFromTag = UUID.randomUUID().toString().replace("-", "").take(10)
     private val sipInstanceUuid = UUID.randomUUID().toString()
+    private val wlanNodeId: String = generateLocallyAdministeredUnicastMac()
+    private val paniCountryIso: String? = MccCountryMap.resolveIsoCountry(profile.mcc)
+    @Volatile private var includePaniCountry: Boolean = paniCountryIso != null
     private val cseqCounter = AtomicInteger(0)
     private val rpMrCounter = AtomicInteger(1)
     private val tpMrCounter = AtomicInteger(1)
@@ -215,6 +220,7 @@ class ImsSipClient(
         log("IMPI (脱敏): ${maskSipId(impi)}")
         log("IMPU (脱敏): ${maskSipId(impu)}")
         log("本地端口/SPI: port-c=$clientPortC, port-s=$clientPortS, spi-c=$clientSpiC, spi-s=$clientSpiS")
+        log("P-Access-Network-Info: ${buildPaniHeaderValue()}")
 
         // 0. 连通性探测：依次检查候选 P-CSCF 的 ICMP 与 TCP 5060
         var chosenPcscfIdx = 0
@@ -254,7 +260,7 @@ class ImsSipClient(
         return runRegisterLoop()
     }
 
-    private fun runRegisterLoop(deadlineMs: Long = Long.MAX_VALUE): Boolean {
+    internal fun runRegisterLoop(deadlineMs: Long = Long.MAX_VALUE): Boolean {
         val currentSa = tunnel.innerSipSa
         if (currentSa != null || !useInnerIpsec) {
             val reserved = setOf(clientSpiC, clientSpiS, currentSa?.clientSpiC, currentSa?.clientSpiS)
@@ -267,7 +273,7 @@ class ImsSipClient(
         }
         var authHeader = "Digest username=\"$impi\", realm=\"$imsDomain\", nonce=\"\", uri=\"sip:$imsDomain\", response=\"\""
 
-        for (attempt in 1..6) {
+        for (attempt in 1..8) {
             if (closed.get() || monotonicMs() >= deadlineMs) return false
             val cseq = cseqCounter.incrementAndGet()
             val req = buildRegisterRequest(cseq, authHeader, regExpiresSec)
@@ -293,6 +299,16 @@ class ImsSipClient(
                 200 -> {
                     onRegisterSuccess(resp)
                     return true
+                }
+
+                400 -> {
+                    if (includePaniCountry && !paniCountryIso.isNullOrBlank()) {
+                        log("⚠️ P-CSCF 返回 400 Bad Request，自动去掉 P-Access-Network-Info 的 country=$paniCountryIso 后重试...")
+                        includePaniCountry = false
+                        continue
+                    }
+                    logRegisterError(resp)
+                    return false
                 }
 
                 420 -> {
@@ -457,6 +473,21 @@ class ImsSipClient(
         }
     }
 
+    internal fun generateLocallyAdministeredUnicastMac(random: SecureRandom = IkeCrypto.random): String {
+        val bytes = ByteArray(6)
+        random.nextBytes(bytes)
+        bytes[0] = ((bytes[0].toInt() and 0xFE) or 0x02).toByte()
+        return HexUtils.bytesToHex(bytes).lowercase()
+    }
+
+    internal fun buildPaniHeaderValue(): String {
+        val base = "IEEE-802.11;i-wlan-node-id=$wlanNodeId"
+        return if (includePaniCountry && !paniCountryIso.isNullOrBlank()) {
+            "$base;country=$paniCountryIso"
+        } else {
+            base
+        }
+    }
     data class SendSmsResult(
         val accepted: Boolean,
         val lastRpMr: Int = -1,
@@ -1237,7 +1268,7 @@ class ImsSipClient(
             sb.append("Proxy-Require: sec-agree\r\n")
             sb.append("Security-Verify: $securityVerifyHeader\r\n")
         }
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         sb.append("User-Agent: IM-client/OMA1.0 OpenVoWiFi/1.0\r\n")
         sb.append("Content-Type: application/sdp\r\n")
         sb.append("Content-Length: ${sdpBytes.size}\r\n\r\n")
@@ -1310,7 +1341,7 @@ class ImsSipClient(
             sb.append("Proxy-Require: sec-agree\r\n")
             sb.append("Security-Verify: $securityVerifyHeader\r\n")
         }
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         for (h in extraHeaders) sb.append("$h\r\n")
         sb.append("Content-Length: 0\r\n\r\n")
         return sb.toString().toByteArray(Charsets.UTF_8)
@@ -1599,7 +1630,7 @@ class ImsSipClient(
         sendRawSipResponse(sb.toString().toByteArray(Charsets.UTF_8), fromTcpConn, udpPeerSrcPort, udpMyDstPort, viaInnerIpsec)
     }
 
-    private fun buildRegisterRequest(cseq: Int, authHeader: String, expires: Int): ByteArray {
+    internal fun buildRegisterRequest(cseq: Int, authHeader: String, expires: Int): ByteArray {
         val branch = "z9hG4bK${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val protoUpper = if (useTcp) "TCP" else "UDP"
         val transportParam = if (useTcp) ";transport=tcp" else ""
@@ -1628,7 +1659,7 @@ class ImsSipClient(
             sb.append("Supported: path\r\n")
         }
         sb.append("Authorization: $authHeader\r\n")
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         sb.append("User-Agent: IM-client/OMA1.0 OpenVoWiFi/1.0\r\n")
         sb.append("Content-Length: 0\r\n\r\n")
         return sb.toString().toByteArray(Charsets.UTF_8)
@@ -1660,7 +1691,7 @@ class ImsSipClient(
         sb.append("CSeq: $cseq MESSAGE\r\n")
         sb.append("P-Preferred-Identity: <$fromUri>\r\n")
         sb.append("Accept-Contact: *;+g.3gpp.smsip\r\n")
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         if (useSecAgree && !securityVerifyHeader.isNullOrBlank()) {
             sb.append("Require: sec-agree\r\n")
             sb.append("Proxy-Require: sec-agree\r\n")
