@@ -34,6 +34,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.widget.Toast
+import androidx.core.net.toUri
 import java.net.DatagramSocket
 import java.util.TreeMap
 import java.util.UUID
@@ -114,10 +115,6 @@ class VoWiFiForegroundService : Service() {
             listeners.remove(l)
         }
 
-        fun getLogSnapshot(): String = synchronized(logLock) {
-            logLines.joinToString("\n")
-        }
-
         fun getLogLinesSnapshot(): List<String> = synchronized(logLock) {
             logLines.toList()
         }
@@ -138,11 +135,7 @@ class VoWiFiForegroundService : Service() {
             val intent = Intent(context, VoWiFiForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
 
         fun stopOnline(context: Context) {
@@ -205,19 +198,19 @@ class VoWiFiForegroundService : Service() {
         instance = this
         repo = SmsRepository(this)
         callLogRepo = CallLogRepository(this)
-        notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notifManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         ensureNotificationChannels()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        return when (intent?.action) {
             ACTION_COPY_OTP -> {
                 val otp = intent.getStringExtra(EXTRA_OTP)
                 val notifId = intent.getIntExtra(EXTRA_NOTIF_ID, -1)
                 if (!otp.isNullOrBlank()) {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("OTP", otp))
                     mainHandler.post {
                         Toast.makeText(applicationContext, "已复制验证码: $otp", Toast.LENGTH_SHORT).show()
@@ -225,39 +218,40 @@ class VoWiFiForegroundService : Service() {
                     if (notifId > 0) notifManager.cancel(notifId)
                 }
                 if (currentState == ConnState.OFFLINE) stopSelf()
-                return START_NOT_STICKY
+                START_NOT_STICKY
             }
 
             ACTION_STOP -> {
                 teardownAsync(stopServiceAfter = true)
-                return START_NOT_STICKY
+                START_NOT_STICKY
             }
 
             ACTION_ANSWER_CALL -> {
                 answerCall(intent.getStringExtra(EXTRA_CALL_ID))
-                return START_STICKY
+                START_STICKY
             }
 
             ACTION_HANGUP_CALL -> {
                 val callId = intent.getStringExtra(EXTRA_CALL_ID)
                 if (!callId.isNullOrBlank()) rejectIncomingCallById(callId) else hangupCall()
-                return START_STICKY
+                START_STICKY
             }
 
             ACTION_START -> synchronized(sessionLock) {
-                if (currentState != ConnState.OFFLINE) return START_STICKY
+                if (currentState != ConnState.OFFLINE) return@synchronized START_STICKY
                 userStopped = false
                 reconnectAttempt = 0
                 reconnectFuture?.cancel(false)
                 reconnectFuture = null
                 currentSimSlot = repo.loadConfig().normalizedSimSlot
                 val gen = sessionGen.incrementAndGet()
-                enterForeground("正在连接 ePDG 并注册 IMS...")
+                enterForeground()
                 connectAsync(gen, isReconnect = false)
-                return START_STICKY
+                START_STICKY
             }
+
+            else -> START_NOT_STICKY
         }
-        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -698,8 +692,8 @@ class VoWiFiForegroundService : Service() {
         notifManager.notify(notifId, builder.build())
     }
 
-    private fun enterForeground(statusText: String) {
-        val notif = buildStatusNotification(statusText)
+    private fun enterForeground() {
+        val notif = buildStatusNotification("正在连接 ePDG 并注册 IMS...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIF_ID_FG, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
         } else {
@@ -790,9 +784,7 @@ class VoWiFiForegroundService : Service() {
         try {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
             val r = RingtoneManager.getRingtone(applicationContext, uri)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                r?.isLooping = true
-            }
+            r?.isLooping = true
             r?.play()
             activeRingtone = r
         } catch (_: Throwable) {
@@ -848,18 +840,18 @@ class VoWiFiForegroundService : Service() {
         activeAnswerToken = token
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            data = Uri.parse("openvowifi://call/open/${Uri.encode(callId)}")
+            data = "openvowifi://call/open/${Uri.encode(callId)}".toUri()
             putExtra(EXTRA_OPEN_CALL, true)
             putExtra(EXTRA_CALL_ID, callId)
         }
         val ansIntent = Intent(openIntent).apply {
-            data = Uri.parse("openvowifi://call/answer/${Uri.encode(callId)}")
+            data = "openvowifi://call/answer/${Uri.encode(callId)}".toUri()
             putExtra(EXTRA_ANSWER_CALL, true)
             putExtra(EXTRA_ANSWER_TOKEN, token)
         }
         val rejIntent = Intent(this, VoWiFiForegroundService::class.java).apply {
             action = ACTION_HANGUP_CALL
-            data = Uri.parse("openvowifi://call/reject/${Uri.encode(callId)}")
+            data = "openvowifi://call/reject/${Uri.encode(callId)}".toUri()
             putExtra(EXTRA_CALL_ID, callId)
         }
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -1096,7 +1088,7 @@ class VoWiFiForegroundService : Service() {
 
     private fun acquireShortWakeLock(tag: String, timeoutMs: Long): PowerManager.WakeLock? {
         return try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
             pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenVoWiFi:$tag").apply {
                 acquire(timeoutMs)
             }

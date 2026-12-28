@@ -95,7 +95,7 @@ object Sms3gppCodec {
                 listOf(encodeSingleGsm7SubmitTpdu(nextTpMr(), destNumber, gsm7, udh = null))
             } else {
                 // 长短信每片最多 153 septets，尽量不把 0x1B 转义符拆断在边界
-                val chunks = splitGsm7Septets(gsm7, 153)
+                val chunks = splitGsm7Septets(gsm7)
                 val total = minOf(chunks.size, 255)
                 chunks.take(total).mapIndexed { idx, part ->
                     val udh = byteArrayOf(0x05, 0x00, 0x03, (concatRef and 0xFF).toByte(), total.toByte(), (idx + 1).toByte())
@@ -264,11 +264,10 @@ object Sms3gppCodec {
     }
 
     private fun decodeUserData(ud: ByteArray, udl: Int, dcs: Int, hasUdh: Boolean): String {
-        val codingGroup = (dcs ushr 4) and 0x0F
-        val alphabet = when {
-            codingGroup in 0..3 || codingGroup == 0x0F -> (dcs ushr 2) and 0x03
-            codingGroup in 0x0C..0x0D -> 0
-            codingGroup == 0x0E -> 2
+        val alphabet = when ((dcs ushr 4) and 0x0F) {
+            in 0..3, 0x0F -> (dcs ushr 2) and 0x03
+            in 0x0C..0x0D -> 0
+            0x0E -> 2
             else -> (dcs ushr 2) and 0x03
         }
 
@@ -352,7 +351,8 @@ object Sms3gppCodec {
         return out.toByteArray()
     }
 
-    private fun splitGsm7Septets(septets: IntArray, maxPerPart: Int): List<IntArray> {
+    private fun splitGsm7Septets(septets: IntArray): List<IntArray> {
+        val maxPerPart = 153
         val parts = mutableListOf<IntArray>()
         var i = 0
         while (i < septets.size) {
@@ -411,7 +411,7 @@ object Sms3gppCodec {
     }
 
     private const val GSM7_BASIC =
-        "@£\$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\u001BÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?" +
+        "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\u001BÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?" +
         "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
 
     private val GSM7_EXT_DECODE = mapOf(
@@ -419,7 +419,7 @@ object Sms3gppCodec {
         0x3C to '[', 0x3D to '~', 0x3E to ']', 0x40 to '|', 0x65 to '€'
     )
 
-    private val GSM7_EXT_ENCODE = GSM7_EXT_DECODE.entries.associate { (k, v) -> v to k }
+    private val GSM7_EXT_ENCODE = GSM7_EXT_DECODE.entries.associate { it.value to it.key }
 
     private fun decodeGsm7Bit(data: ByteArray, offset: Int, totalSeptets: Int, skipSeptets: Int): String {
         val sb = StringBuilder()
@@ -441,7 +441,7 @@ object Sms3gppCodec {
                 escaped = false
             } else if (septet == 0x1B) {
                 escaped = true
-            } else if (septet < GSM7_BASIC.length) {
+            } else {
                 sb.append(GSM7_BASIC[septet])
             }
         }

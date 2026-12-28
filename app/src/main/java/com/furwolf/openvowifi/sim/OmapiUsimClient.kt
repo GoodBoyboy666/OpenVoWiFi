@@ -36,8 +36,31 @@ data class SimProfileInfo(
 }
 
 sealed class AkaAuthResult {
-    data class Success(val res: ByteArray, val ck: ByteArray, val ik: ByteArray) : AkaAuthResult()
-    data class SyncFailure(val auts: ByteArray) : AkaAuthResult()
+    data class Success(val res: ByteArray, val ck: ByteArray, val ik: ByteArray) : AkaAuthResult() {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is Success) return false
+            return res.contentEquals(other.res) && ck.contentEquals(other.ck) && ik.contentEquals(other.ik)
+        }
+
+        override fun hashCode(): Int {
+            var result = res.contentHashCode()
+            result = 31 * result + ck.contentHashCode()
+            result = 31 * result + ik.contentHashCode()
+            return result
+        }
+    }
+
+    data class SyncFailure(val auts: ByteArray) : AkaAuthResult() {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is SyncFailure) return false
+            return auts.contentEquals(other.auts)
+        }
+
+        override fun hashCode(): Int = auts.contentHashCode()
+    }
+
     data class Error(val sw: String, val rawHex: String, val message: String) : AkaAuthResult()
 }
 
@@ -351,7 +374,7 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         log("发送前 EF_IMSI : ${beforeImsi?.let { maskImsiForLog(it) } ?: "(读取失败)"}")
         val lociRaw = selectAndReadBinary(ch, byteArrayOf(0x6F, 0x7E), 11, log)
         if (lociRaw != null && lociRaw.size >= 11) {
-            val lociPlmn = decodePlmnBcd(lociRaw, 4)
+            val lociPlmn = decodePlmnBcd(lociRaw.copyOfRange(4, 7))
             val updStatus = lociRaw[10].toInt() and 0xFF
             log("发送前 EF_LOCI : ${HexUtils.bytesToHex(lociRaw)} (PLMN=$lociPlmn, status=$updStatus)")
         } else {
@@ -451,11 +474,11 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         )
     }
 
-    private fun decodePlmnBcd(data: ByteArray, offset: Int): String {
-        if (offset + 3 > data.size) return "?"
-        val b0 = data[offset].toInt() and 0xFF
-        val b1 = data[offset + 1].toInt() and 0xFF
-        val b2 = data[offset + 2].toInt() and 0xFF
+    private fun decodePlmnBcd(data: ByteArray): String {
+        if (data.size < 3) return "?"
+        val b0 = data[0].toInt() and 0xFF
+        val b1 = data[1].toInt() and 0xFF
+        val b2 = data[2].toInt() and 0xFF
         if (b0 == 0xFF && b1 == 0xFF && b2 == 0xFF) return "(空/未驻网)"
         val mcc1 = b0 and 0x0F
         val mcc2 = (b0 ushr 4) and 0x0F
@@ -505,8 +528,7 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         }
 
         val data = resp.copyOfRange(0, resp.size - 2)
-        val tag = data[0].toInt() and 0xFF
-        return when (tag) {
+        return when (val tag = data[0].toInt() and 0xFF) {
             0xDB -> {
                 try {
                     var pos = 1
@@ -542,7 +564,7 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         return try {
             if (!selectFile(ch, fileId)) return null
             val raw = if (isRecordFile) {
-                readRecord(ch, 1)
+                readFirstRecord(ch)
             } else {
                 readBinaryAuto(ch, 128)
             } ?: return null
@@ -565,7 +587,7 @@ class OmapiUsimClient(private val context: Context) : Closeable {
     private fun readSmscFromEfSmsp(ch: Channel): String? {
         return try {
             if (!selectFile(ch, byteArrayOf(0x6F, 0x42))) return null
-            val rec = readRecord(ch, 1) ?: return null
+            val rec = readFirstRecord(ch) ?: return null
             // EF_SMSP 末尾固定 28 字节：ParamInd(1) + DestAddr(12) + SCAddr(12) + PID(1) + DCS(1) + VP(1)
             if (rec.size < 28) return null
             val base = rec.size - 28
@@ -574,7 +596,7 @@ class OmapiUsimClient(private val context: Context) : Closeable {
             if ((paramInd and 0x02) != 0) return null
             val scStart = base + 13
             val scLen = rec[scStart].toInt() and 0xFF
-            if (scLen < 2 || scLen > 11 || scStart + 1 + scLen > rec.size) return null
+            if (scLen !in 2..11 || scStart + 1 + scLen > rec.size) return null
             val tonNpi = rec[scStart + 1].toInt() and 0xFF
             val digits = decodeSwappedBcd(rec, scStart + 2, scLen - 1)
             if (digits.isEmpty()) return null
@@ -590,12 +612,12 @@ class OmapiUsimClient(private val context: Context) : Closeable {
     private fun readMsisdnFromEfMsisdn(ch: Channel): String? {
         return try {
             if (!selectFile(ch, byteArrayOf(0x6F, 0x40))) return null
-            val rec = readRecord(ch, 1) ?: return null
+            val rec = readFirstRecord(ch) ?: return null
             // EF_MSISDN 末尾固定 14 字节：Len(1) + TON/NPI(1) + BCD(10) + CCP2(1) + Ext5(1)
             if (rec.size < 14) return null
             val base = rec.size - 14
             val bcdLen = rec[base].toInt() and 0xFF
-            if (bcdLen < 2 || bcdLen > 11 || base + 1 + bcdLen > rec.size) return null
+            if (bcdLen !in 2..11 || base + 1 + bcdLen > rec.size) return null
             val tonNpi = rec[base + 1].toInt() and 0xFF
             val digits = decodeSwappedBcd(rec, base + 2, bcdLen - 1)
             if (digits.isEmpty()) return null
@@ -621,12 +643,12 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         return false
     }
 
-    private fun readRecord(ch: Channel, recordNum: Int): ByteArray? {
-        var resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), recordNum.toByte(), 0x04, 0x00))
+    private fun readFirstRecord(ch: Channel): ByteArray? {
+        var resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), 0x01, 0x04, 0x00))
         var sw = HexUtils.getStatusWord(resp)
         if (sw.startsWith("6C") && resp.size >= 2) {
             val le = resp[resp.size - 1]
-            resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), recordNum.toByte(), 0x04, le))
+            resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), 0x01, 0x04, le))
             sw = HexUtils.getStatusWord(resp)
         }
         if (sw != "9000" || resp.size <= 2) return null

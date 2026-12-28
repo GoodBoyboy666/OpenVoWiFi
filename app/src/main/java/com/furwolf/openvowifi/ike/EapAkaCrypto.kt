@@ -21,11 +21,9 @@ object EapAkaCrypto {
     const val EAP_TYPE_AKA_PRIME = 50
 
     const val SUBTYPE_AKA_CHALLENGE = 1
-    const val SUBTYPE_AKA_AUTH_REJECT = 2
     const val SUBTYPE_AKA_SYNC_FAILURE = 4
     const val SUBTYPE_AKA_IDENTITY = 5
     const val SUBTYPE_AKA_NOTIFICATION = 12
-    const val SUBTYPE_AKA_CLIENT_ERROR = 14
 
     const val AT_RAND = 1
     const val AT_AUTN = 2
@@ -35,7 +33,6 @@ object EapAkaCrypto {
     const val AT_NOTIFICATION = 12
     const val AT_IDENTITY = 14
     const val AT_KDF_INPUT = 23
-    const val AT_KDF = 24
 
     data class EapPacket(
         val code: Int,
@@ -44,7 +41,27 @@ object EapAkaCrypto {
         val subtype: Int = 0,
         val attributes: Map<Int, ByteArray> = emptyMap(),
         val raw: ByteArray
-    )
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is EapPacket) return false
+            if (code != other.code || identifier != other.identifier || type != other.type || subtype != other.subtype) return false
+            if (attributes.size != other.attributes.size) return false
+            if (!attributes.keys.all { key -> attributes[key].contentEquals(other.attributes[key]) }) return false
+            return raw.contentEquals(other.raw)
+        }
+
+        override fun hashCode(): Int {
+            var result = code
+            result = 31 * result + identifier
+            result = 31 * result + type
+            result = 31 * result + subtype
+            val attrsHash = attributes.keys.sumOf { key -> key.hashCode() xor attributes.getValue(key).contentHashCode() }
+            result = 31 * result + attrsHash
+            result = 31 * result + raw.contentHashCode()
+            return result
+        }
+    }
 
     data class EapAkaKeys(
         val kEncr: ByteArray,
@@ -52,7 +69,26 @@ object EapAkaCrypto {
         val msk: ByteArray,
         val emsk: ByteArray,
         val isPrime: Boolean
-    )
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is EapAkaKeys) return false
+            return kEncr.contentEquals(other.kEncr) &&
+                kAut.contentEquals(other.kAut) &&
+                msk.contentEquals(other.msk) &&
+                emsk.contentEquals(other.emsk) &&
+                isPrime == other.isPrime
+        }
+
+        override fun hashCode(): Int {
+            var result = kEncr.contentHashCode()
+            result = 31 * result + kAut.contentHashCode()
+            result = 31 * result + msk.contentHashCode()
+            result = 31 * result + emsk.contentHashCode()
+            result = 31 * result + isPrime.hashCode()
+            return result
+        }
+    }
 
     fun parseEap(data: ByteArray): EapPacket {
         if (data.size < 4) throw IllegalArgumentException("EAP 报文过短: ${data.size}")
@@ -165,7 +201,7 @@ object EapAkaCrypto {
         System.arraycopy(ckPrime, 0, ikCkPrime, 16, 16)
 
         val seed = ("EAP-AKA'$identity").toByteArray(Charsets.US_ASCII)
-        val keyMaterial = prfPrimeSha256(ikCkPrime, seed, 208)
+        val keyMaterial = prfPrimeSha256(ikCkPrime, seed)
 
         return EapAkaKeys(
             kEncr = keyMaterial.copyOfRange(0, 16),
@@ -280,12 +316,11 @@ object EapAkaCrypto {
      * 注意: RFC 4187 10.9 中 AT_AUTS 无 2 字节保留字段 (Type 1B + Len 1B(=4) + AUTS 14B = 16B)
      */
     fun buildAkaSyncFailureResponse(identifier: Int, eapType: Int, auts: ByteArray): ByteArray {
-        val totalLen = 8 + 16
-        val out = ByteArray(totalLen)
+        val out = ByteArray(24)
         out[0] = EAP_CODE_RESPONSE.toByte()
         out[1] = identifier.toByte()
-        out[2] = ((totalLen ushr 8) and 0xFF).toByte()
-        out[3] = (totalLen and 0xFF).toByte()
+        out[2] = 0
+        out[3] = 24
         out[4] = eapType.toByte()
         out[5] = SUBTYPE_AKA_SYNC_FAILURE.toByte()
         out[6] = 0
@@ -347,7 +382,8 @@ object EapAkaCrypto {
         return mac.doFinal(data)
     }
 
-    private fun prfPrimeSha256(key: ByteArray, seed: ByteArray, outLen: Int): ByteArray {
+    private fun prfPrimeSha256(key: ByteArray, seed: ByteArray): ByteArray {
+        val outLen = 208
         val out = ByteArrayOutputStream()
         var prev = ByteArray(0)
         var counter = 1

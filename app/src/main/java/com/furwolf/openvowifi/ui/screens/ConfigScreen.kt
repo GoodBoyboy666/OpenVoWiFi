@@ -23,7 +23,6 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -49,7 +48,6 @@ import androidx.compose.ui.unit.sp
 import com.furwolf.openvowifi.data.VoWiFiConfig
 import com.furwolf.openvowifi.service.VoWiFiForegroundService
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConfigScreen(
     state: OpenVoWiFiUiState,
@@ -115,7 +113,9 @@ fun ConfigScreen(
                 VoWiFiConfig.SIM_SLOT_2 to "SIM2（卡槽 2）"
             )
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                simOptions.forEachIndexed { index, (slot, label) ->
+                simOptions.forEachIndexed { index, option ->
+                    val slot = option.first
+                    val label = option.second
                     SegmentedButton(
                         selected = selectedSimSlot == slot,
                         onClick = { onSelectSimSlot(slot) },

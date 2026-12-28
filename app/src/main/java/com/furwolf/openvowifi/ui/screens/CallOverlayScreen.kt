@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Dialpad
@@ -32,7 +33,6 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import com.furwolf.openvowifi.ims.ImsSipClient
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.time.Duration.Companion.seconds
 
 @Composable
 fun CallOverlayScreen(
@@ -78,7 +79,7 @@ fun CallOverlayScreen(
     LaunchedEffect(call.state, call.startedAtMs) {
         while (call.state == ImsSipClient.CallState.ACTIVE && call.startedAtMs > 0L) {
             elapsedSec = maxOf(0L, (System.currentTimeMillis() - call.startedAtMs) / 1000L)
-            delay(1000L)
+            delay(1.seconds)
         }
     }
 
@@ -302,7 +303,7 @@ fun CallOverlayScreen(
                         onClick = { showDtmf = !showDtmf }
                     )
                     CallCircleToggle(
-                        icon = Icons.Rounded.VolumeUp,
+                        icon = Icons.AutoMirrored.Rounded.VolumeUp,
                         label = if (isSpeakerOn) "免提开" else "免提",
                         active = isSpeakerOn,
                         onClick = onToggleSpeaker

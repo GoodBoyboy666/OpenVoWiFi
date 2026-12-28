@@ -16,7 +16,6 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -87,18 +86,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.furwolf.openvowifi.data.CallLogEntity
 import com.furwolf.openvowifi.data.CallLogRepository
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 
-private val callFmtToday = SimpleDateFormat("今天 HH:mm", Locale.getDefault())
-private val callFmtOther = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
-private val callFmtDay = SimpleDateFormat("yyyyMMdd", Locale.getDefault())
+private val callFmtToday = DateTimeFormatter.ofPattern("'今天' HH:mm", Locale.ROOT)
+private val callFmtOther = DateTimeFormatter.ofPattern("MM-dd HH:mm", Locale.ROOT)
 
 private fun formatCallTime(tsMs: Long): String {
-    val d = Date(tsMs)
-    return if (callFmtDay.format(d) == callFmtDay.format(Date())) callFmtToday.format(d) else callFmtOther.format(d)
+    val zone = ZoneId.systemDefault()
+    val dateTime = Instant.ofEpochMilli(tsMs).atZone(zone)
+    val formatter = if (dateTime.toLocalDate() == LocalDate.now(zone)) callFmtToday else callFmtOther
+    return dateTime.format(formatter.withLocale(Locale.getDefault()))
 }
 
 private fun formatDuration(sec: Int): String {
@@ -107,18 +109,19 @@ private fun formatDuration(sec: Int): String {
     return String.format(Locale.US, "%02d:%02d", m, s)
 }
 
+private data class DialpadKey(val digit: String, val sub: String)
+
 private fun extractDialableFromClipboard(raw: String): String {
     val sb = StringBuilder()
     for (ch in raw) {
-        when {
-            ch in '0'..'9' || ch == '*' || ch == '#' -> sb.append(ch)
-            ch == '+' && sb.isEmpty() -> sb.append(ch)
+        when (ch) {
+            in '0'..'9', '*', '#' -> sb.append(ch)
+            '+' -> if (sb.isEmpty()) sb.append(ch)
         }
     }
     return sb.toString()
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DialerScreen(
     isOnline: Boolean,
@@ -392,7 +395,6 @@ fun DialerScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DialpadDrawerSheet(
     number: String,
@@ -444,10 +446,10 @@ private fun DialpadDrawerSheet(
     }
 
     val padRows = listOf(
-        listOf("1" to "", "2" to "ABC", "3" to "DEF"),
-        listOf("4" to "GHI", "5" to "JKL", "6" to "MNO"),
-        listOf("7" to "PQRS", "8" to "TUV", "9" to "WXYZ"),
-        listOf("*" to "", "0" to "+", "#" to "")
+        listOf(DialpadKey("1", ""), DialpadKey("2", "ABC"), DialpadKey("3", "DEF")),
+        listOf(DialpadKey("4", "GHI"), DialpadKey("5", "JKL"), DialpadKey("6", "MNO")),
+        listOf(DialpadKey("7", "PQRS"), DialpadKey("8", "TUV"), DialpadKey("9", "WXYZ")),
+        listOf(DialpadKey("*", ""), DialpadKey("0", "+"), DialpadKey("#", ""))
     )
 
     Surface(
@@ -666,7 +668,6 @@ private fun DialpadDrawerSheet(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CallLogRowCard(
     item: CallLogEntity,

@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import androidx.core.content.edit
 
 data class SmsMessageEntity(
     val id: Long,
@@ -250,12 +251,12 @@ class SmsRepository(context: Context) : SQLiteOpenHelper(
     )
 
     fun saveConfig(cfg: VoWiFiConfig) {
-        prefs.edit()
-            .putString("epdg_override", cfg.epdgOverride.trim())
-            .putString("apn", cfg.apn.trim().ifEmpty { "ims" })
-            .putString("nai_override", cfg.naiOverride.trim())
-            .putString("smsc_override", cfg.smscOverride.trim())
-            .putInt("sim_slot", cfg.normalizedSimSlot)
-            .apply()
+        prefs.edit {
+            putString("epdg_override", cfg.epdgOverride.trim())
+            putString("apn", cfg.apn.trim().ifEmpty { "ims" })
+            putString("nai_override", cfg.naiOverride.trim())
+            putString("smsc_override", cfg.smscOverride.trim())
+            putInt("sim_slot", cfg.normalizedSimSlot)
+        }
     }
 }

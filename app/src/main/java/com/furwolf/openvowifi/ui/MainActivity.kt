@@ -3,7 +3,6 @@ package com.furwolf.openvowifi.ui
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -247,7 +246,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         }
 
         override fun onCopyText(label: String, text: String) {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText(label, text))
             Toast.makeText(this@MainActivity, "已复制$label", Toast.LENGTH_SHORT).show()
         }
@@ -308,7 +307,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
+        this.intent = intent
         handleIncomingIntent(intent)
     }
 
@@ -497,9 +496,8 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
     }
 
     private fun refreshPermissions() {
-        val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val notifOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        } else true
         val micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         uiState = uiState.copy(hasNotifPermission = notifOk, hasMicPermission = micOk)
     }

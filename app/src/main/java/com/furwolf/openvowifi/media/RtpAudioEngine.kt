@@ -49,7 +49,9 @@ class RtpAudioEngine(
         private fun seqDiff(a: Int, b: Int): Int = ((a - b) shl 16) shr 16
     }
 
-    private data class RtpPacket(
+    private data class AmrToc(val ft: Int, val q: Int)
+
+    private class RtpPacket(
         val seq: Int,
         val ssrc: Int,
         val marker: Boolean,
@@ -817,14 +819,14 @@ class RtpAudioEngine(
         if (rtpPayload.size < 2) return frames
 
         if (octetAlign) {
-            val tocs = mutableListOf<Pair<Int, Int>>()
+            val tocs = mutableListOf<AmrToc>()
             var pos = 1
             while (pos < rtpPayload.size) {
                 val b = rtpPayload[pos++].toInt() and 0xFF
                 val f = (b ushr 7) and 0x01
                 val ft = (b ushr 3) and 0x0F
                 val q = (b ushr 2) and 0x01
-                tocs.add(ft to q)
+                tocs.add(AmrToc(ft, q))
                 if (f == 0) break
             }
             for ((ft, q) in tocs) {
@@ -841,12 +843,12 @@ class RtpAudioEngine(
             val reader = BitReader(rtpPayload)
             if (reader.remainingBits() < 10) return frames
             reader.readBits(4)
-            val tocs = mutableListOf<Pair<Int, Int>>()
+            val tocs = mutableListOf<AmrToc>()
             while (reader.remainingBits() >= 6) {
                 val f = reader.readBits(1)
                 val ft = reader.readBits(4)
                 val q = reader.readBits(1)
-                tocs.add(ft to q)
+                tocs.add(AmrToc(ft, q))
                 if (f == 0) break
             }
             for ((ft, q) in tocs) {

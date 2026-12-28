@@ -4,7 +4,6 @@ import com.furwolf.openvowifi.ike.IkeCrypto
 import com.furwolf.openvowifi.ike.IkeV2EpdgClient
 import com.furwolf.openvowifi.util.HexUtils
 
-import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
 import java.net.DatagramPacket
@@ -48,6 +47,39 @@ class EspTunnel(
     ) {
         val outSeqPortS = AtomicInteger(0)
         val outSeqPortC = AtomicInteger(0)
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is InnerSipIpsecSa) return false
+            return alg == other.alg &&
+                ealg == other.ealg &&
+                ik.contentEquals(other.ik) &&
+                ck.contentEquals(other.ck) &&
+                clientSpiC == other.clientSpiC &&
+                clientSpiS == other.clientSpiS &&
+                serverSpiC == other.serverSpiC &&
+                serverSpiS == other.serverSpiS &&
+                clientPortC == other.clientPortC &&
+                clientPortS == other.clientPortS &&
+                serverPortC == other.serverPortC &&
+                serverPortS == other.serverPortS
+        }
+
+        override fun hashCode(): Int {
+            var result = alg.hashCode()
+            result = 31 * result + ealg.hashCode()
+            result = 31 * result + ik.contentHashCode()
+            result = 31 * result + ck.contentHashCode()
+            result = 31 * result + clientSpiC.hashCode()
+            result = 31 * result + clientSpiS.hashCode()
+            result = 31 * result + serverSpiC.hashCode()
+            result = 31 * result + serverSpiS.hashCode()
+            result = 31 * result + clientPortC
+            result = 31 * result + clientPortS
+            result = 31 * result + serverPortC
+            result = 31 * result + serverPortS
+            return result
+        }
     }
 
     val isIpv6: Boolean
@@ -76,10 +108,9 @@ class EspTunnel(
             e: Throwable,
             socketClosed: Boolean,
             consecutiveIoErrors: Int
-        ): Boolean {
-            if (isImmediateFatalSocketError(e, socketClosed)) return true
-            return e is IOException && consecutiveIoErrors >= MAX_CONSECUTIVE_RX_IO_ERRORS
-        }
+        ): Boolean =
+            isImmediateFatalSocketError(e, socketClosed) ||
+                (e is IOException && consecutiveIoErrors >= MAX_CONSECUTIVE_RX_IO_ERRORS)
 
         /**
          * 遍历 IKEv2 INFORMATIONAL 解密后的载荷链，若包含 DELETE (Payload 42) 则返回被删协议号 (1=IKE, 3=ESP)
@@ -186,20 +217,24 @@ class EspTunnel(
         val v6Local = live.internalIpv6.firstOrNull()?.substringBefore("/")
         val v6Pcscfs = live.pcscfIpv6
 
-        if (!v4Local.isNullOrBlank() && v4Pcscfs.isNotEmpty()) {
-            isIpv6 = false
-            localIp = InetAddress.getByName(v4Local)
-            pcscfIps = v4Pcscfs.map { InetAddress.getByName(it) }
-            pcscfIp = pcscfIps[0]
-        } else if (!v6Local.isNullOrBlank() && v6Pcscfs.isNotEmpty()) {
-            isIpv6 = true
-            localIp = InetAddress.getByName(v6Local)
-            pcscfIps = v6Pcscfs.map { InetAddress.getByName(it) }
-            pcscfIp = pcscfIps[0]
-        } else {
-            throw IllegalStateException(
-                "未找到匹配地址族的 IMS 内网 IP 与 P-CSCF (IPv4=${live.internalIpv4}/${live.pcscfIpv4}, IPv6=${live.internalIpv6}/${live.pcscfIpv6})"
-            )
+        when {
+            !v4Local.isNullOrBlank() && v4Pcscfs.isNotEmpty() -> {
+                isIpv6 = false
+                localIp = InetAddress.getByName(v4Local)
+                pcscfIps = v4Pcscfs.map { InetAddress.getByName(it) }
+                pcscfIp = pcscfIps[0]
+            }
+            !v6Local.isNullOrBlank() && v6Pcscfs.isNotEmpty() -> {
+                isIpv6 = true
+                localIp = InetAddress.getByName(v6Local)
+                pcscfIps = v6Pcscfs.map { InetAddress.getByName(it) }
+                pcscfIp = pcscfIps[0]
+            }
+            else -> {
+                throw IllegalStateException(
+                    "未找到匹配地址族的 IMS 内网 IP 与 P-CSCF (IPv4=${live.internalIpv4}/${live.pcscfIpv4}, IPv6=${live.internalIpv6}/${live.pcscfIpv6})"
+                )
+            }
         }
         localIpText = localIp.hostAddress ?: ""
     }
@@ -288,7 +323,7 @@ class EspTunnel(
                 icmp[1] = 0
                 writeUInt16(icmp, 4, 0x1234)
                 writeUInt16(icmp, 6, 1)
-                val csum = internetChecksum(icmp, 0, icmp.size)
+                val csum = internetChecksum(icmp, icmp.size)
                 writeUInt16(icmp, 2, csum)
                 sendInnerIpPayload(protocol = 1, payload = icmp)
             } else {
@@ -485,12 +520,14 @@ class EspTunnel(
             return
         }
 
-        val (nextHdr, innerIp) = try {
+        val outerUnwrapped = try {
             unwrapOuterEsp(pkt)
         } catch (e: Throwable) {
             log("⚠️ 外层 ESP 解密失败 (${pkt.size}B): ${e.javaClass.simpleName}: ${e.message}")
             return
         }
+        val nextHdr = outerUnwrapped.first
+        val innerIp = outerUnwrapped.second
 
         if (nextHdr != 4 && nextHdr != 41) {
             log("    [RX] 外层 ESP 解密成功但 nextHdr=$nextHdr (${innerIp.size}B)")
@@ -572,12 +609,14 @@ class EspTunnel(
             6 -> deliverTcp(ipPayload, viaInnerIpsec = false)
             50 -> {
                 if (ipPayload.size < 8) return
-                val (innerNext, innerData) = try {
+                val innerUnwrapped = try {
                     unwrapInboundInnerSipEsp(ipPayload) ?: return
                 } catch (error: Throwable) {
                     log("⚠️ 内层 SIP IPsec 解密失败: ${error.javaClass.simpleName}: ${error.message}")
                     return
                 }
+                val innerNext = innerUnwrapped.first
+                val innerData = innerUnwrapped.second
                 when (innerNext) {
                     17 -> deliverUdp(srcAddr, innerData, viaInnerIpsec = true)
                     6 -> deliverTcp(innerData, viaInnerIpsec = true)
@@ -927,34 +966,36 @@ class EspTunnel(
     // =========================================================================
 
     private fun wrapIpHeader(src: InetAddress, dst: InetAddress, protocol: Int, payload: ByteArray): ByteArray {
-        return if (src is Inet4Address && dst is Inet4Address) {
-            val totalLen = 20 + payload.size
-            val ip = ByteArray(totalLen)
-            ip[0] = 0x45.toByte()
-            ip[1] = 0x00
-            writeUInt16(ip, 2, totalLen)
-            writeUInt16(ip, 4, ip4IdCounter.incrementAndGet() and 0xFFFF)
-            ip[6] = 0x00 // 允许必要时分片，避免 MTU 偏小环境黑洞
-            ip[7] = 0x00
-            ip[8] = 64.toByte()
-            ip[9] = protocol.toByte()
-            System.arraycopy(src.address, 0, ip, 12, 4)
-            System.arraycopy(dst.address, 0, ip, 16, 4)
-            writeUInt16(ip, 10, internetChecksum(ip, 0, 20))
-            System.arraycopy(payload, 0, ip, 20, payload.size)
-            ip
-        } else if (src is Inet6Address && dst is Inet6Address) {
-            val ip = ByteArray(40 + payload.size)
-            ip[0] = 0x60.toByte()
-            writeUInt16(ip, 4, payload.size)
-            ip[6] = protocol.toByte()
-            ip[7] = 64.toByte()
-            System.arraycopy(src.address, 0, ip, 8, 16)
-            System.arraycopy(dst.address, 0, ip, 24, 16)
-            System.arraycopy(payload, 0, ip, 40, payload.size)
-            ip
-        } else {
-            throw IllegalArgumentException("源/目标 IP 地址族不匹配")
+        return when {
+            src is Inet4Address && dst is Inet4Address -> {
+                val totalLen = 20 + payload.size
+                val ip = ByteArray(totalLen)
+                ip[0] = 0x45.toByte()
+                ip[1] = 0x00
+                writeUInt16(ip, 2, totalLen)
+                writeUInt16(ip, 4, ip4IdCounter.incrementAndGet() and 0xFFFF)
+                ip[6] = 0x00 // 允许必要时分片，避免 MTU 偏小环境黑洞
+                ip[7] = 0x00
+                ip[8] = 64.toByte()
+                ip[9] = protocol.toByte()
+                System.arraycopy(src.address, 0, ip, 12, 4)
+                System.arraycopy(dst.address, 0, ip, 16, 4)
+                writeUInt16(ip, 10, internetChecksum(ip, 20))
+                System.arraycopy(payload, 0, ip, 20, payload.size)
+                ip
+            }
+            src is Inet6Address && dst is Inet6Address -> {
+                val ip = ByteArray(40 + payload.size)
+                ip[0] = 0x60.toByte()
+                writeUInt16(ip, 4, payload.size)
+                ip[6] = protocol.toByte()
+                ip[7] = 64.toByte()
+                System.arraycopy(src.address, 0, ip, 8, 16)
+                System.arraycopy(dst.address, 0, ip, 24, 16)
+                System.arraycopy(payload, 0, ip, 40, payload.size)
+                ip
+            }
+            else -> throw IllegalArgumentException("源/目标 IP 地址族不匹配")
         }
     }
 
@@ -1024,19 +1065,18 @@ class EspTunnel(
             writeUInt16(buf, 10, segment.size)
         }
         System.arraycopy(segment, 0, buf, pseudoLen, segment.size)
-        return internetChecksum(buf, 0, buf.size)
+        return internetChecksum(buf, buf.size)
     }
 
-    private fun internetChecksum(data: ByteArray, offset: Int, length: Int): Int {
+    private fun internetChecksum(data: ByteArray, length: Int): Int {
         var sum = 0L
-        var i = offset
-        val end = offset + length
-        while (i + 1 < end) {
+        var i = 0
+        while (i + 1 < length) {
             val word = ((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)
             sum += word
             i += 2
         }
-        if (i < end) {
+        if (i < length) {
             sum += (data[i].toInt() and 0xFF) shl 8
         }
         while ((sum ushr 16) != 0L) {

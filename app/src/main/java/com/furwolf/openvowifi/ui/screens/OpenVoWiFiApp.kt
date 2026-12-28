@@ -75,6 +75,7 @@ import com.furwolf.openvowifi.ims.ImsSipClient
 import com.furwolf.openvowifi.service.VoWiFiForegroundService
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.time.Duration.Companion.seconds
 
 data class OpenVoWiFiUiState(
     val connState: VoWiFiForegroundService.ConnState = VoWiFiForegroundService.ConnState.OFFLINE,
@@ -137,7 +138,6 @@ interface OpenVoWiFiActions {
     fun onCopyText(label: String, text: String)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OpenVoWiFiApp(
     state: OpenVoWiFiUiState,
@@ -167,7 +167,7 @@ fun OpenVoWiFiApp(
                     )
                     if (showMiniCallBanner) {
                         MiniCallBanner(
-                            call = state.activeCall!!,
+                            call = state.activeCall,
                             addStatusBarPadding = false,
                             onExpand = { actions.onMinimizeCall(false) }
                         )
@@ -286,7 +286,7 @@ fun OpenVoWiFiApp(
                 Column(modifier = Modifier.fillMaxSize()) {
                     if (showMiniCallBanner) {
                         MiniCallBanner(
-                            call = state.activeCall!!,
+                            call = state.activeCall,
                             addStatusBarPadding = true,
                             onExpand = { actions.onMinimizeCall(false) }
                         )
@@ -461,7 +461,7 @@ private fun MiniCallBanner(
     LaunchedEffect(call.callId, call.state, call.startedAtMs) {
         while (call.state == ImsSipClient.CallState.ACTIVE && call.startedAtMs > 0L) {
             elapsedSec = maxOf(0L, (System.currentTimeMillis() - call.startedAtMs) / 1000L)
-            delay(1000L)
+            delay(1.seconds)
         }
     }
     val label = when (call.state) {

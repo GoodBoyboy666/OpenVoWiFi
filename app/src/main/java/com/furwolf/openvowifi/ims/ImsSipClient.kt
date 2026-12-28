@@ -38,6 +38,10 @@ class ImsSipClient(
     private val onRegistrationLost: ((reason: String) -> Unit)? = null
 ) : Closeable {
 
+    private companion object {
+        private const val REGISTER_DIGEST_NC = "00000001"
+    }
+
     enum class CallState { IDLE, OUTGOING_DIALING, OUTGOING_RINGING, INCOMING_RINGING, ACTIVE }
 
     data class ActiveCallInfo(
@@ -55,7 +59,7 @@ class ImsSipClient(
         fun onEarlyMediaStarted()
     }
 
-    private data class CallDialog(
+    private class CallDialog(
         val callId: String,
         val peerDisplay: String,
         val isOutgoing: Boolean,
@@ -107,6 +111,27 @@ class ImsSipClient(
 
         fun cseqNum(): Int = header("CSeq")?.trim()?.substringBefore(" ")?.toIntOrNull() ?: -1
         fun cseqMethod(): String = header("CSeq")?.trim()?.substringAfter(" ")?.trim()?.uppercase() ?: ""
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is SipMessage) return false
+            return startLine == other.startLine &&
+                isResponse == other.isResponse &&
+                statusCode == other.statusCode &&
+                method == other.method &&
+                headers == other.headers &&
+                body.contentEquals(other.body)
+        }
+
+        override fun hashCode(): Int {
+            var result = startLine.hashCode()
+            result = 31 * result + isResponse.hashCode()
+            result = 31 * result + statusCode
+            result = 31 * result + method.hashCode()
+            result = 31 * result + headers.hashCode()
+            result = 31 * result + body.contentHashCode()
+            return result
+        }
     }
 
     private data class PendingWaiter(
@@ -409,17 +434,14 @@ class ImsSipClient(
                                 log("    ℹ️ P-CSCF 未返回 Security-Server，继续当前外层 ePDG 隧道通道")
                             }
 
-                            val nc = "00000001"
                             val cnonce = UUID.randomUUID().toString().replace("-", "").take(16)
                             val digestResp = computeAkav1Md5Response(
                                 username = impi,
                                 realm = realm,
                                 resBytes = aka.res,
-                                method = "REGISTER",
                                 uri = "sip:$imsDomain",
                                 nonce = nonceB64,
                                 qop = qop,
-                                nc = nc,
                                 cnonce = cnonce
                             )
 
@@ -427,7 +449,7 @@ class ImsSipClient(
                                 append("Digest username=\"$impi\", realm=\"$realm\", nonce=\"$nonceB64\", ")
                                 append("uri=\"sip:$imsDomain\", response=\"$digestResp\", algorithm=$alg")
                                 if (!qop.isNullOrBlank() && qop.contains("auth")) {
-                                    append(", qop=auth, nc=$nc, cnonce=\"$cnonce\"")
+                                    append(", qop=auth, nc=$REGISTER_DIGEST_NC, cnonce=\"$cnonce\"")
                                 }
                                 if (!opaque.isNullOrBlank()) {
                                     append(", opaque=\"$opaque\"")
@@ -461,8 +483,8 @@ class ImsSipClient(
     private fun logRegisterError(resp: SipMessage) {
         log("❌ REGISTER 返回错误状态: ${resp.startLine}")
         log("    --- 完整响应头 ---")
-        for ((name, values) in resp.headers) {
-            for (value in values) {
+        for (name in resp.headers.keys) {
+            for (value in resp.headers.getValue(name)) {
                 log("    $name: ${maskImsiInText(value)}")
             }
         }
@@ -527,8 +549,9 @@ class ImsSipClient(
         val myUri = associatedSipUri ?: impu
         var lastRpMr = -1
 
-        for ((idx, pair) in parts.withIndex()) {
-            val (rpMr, rpData) = pair
+        for (idx in parts.indices) {
+            val rpMr = parts[idx].first
+            val rpData = parts[idx].second
             lastRpMr = rpMr
             val cseq = cseqCounter.incrementAndGet()
             val msgBytes = buildSipMessageRequest(
@@ -674,13 +697,13 @@ class ImsSipClient(
                     log("⚠️ [IMS 保活] 异常: ${e.message}")
                 }
                 if (++failures > backoffSec.size || monotonicMs() >= deadline) break
-                log("⚠️ [IMS 保活] 第 ${failures} 次续租失败，${backoffSec[failures - 1]} 秒后重试（不超过剩余租约）")
+                log("⚠️ [IMS 保活] 第 $failures 次续租失败，${backoffSec[failures - 1]} 秒后重试（不超过剩余租约）")
             }
             if (closed.get() || !isRegistered || reRegThread !== Thread.currentThread()) return@Thread
             if (regLostNotified.compareAndSet(false, true)) {
                 isRegistered = false
                 val cause = if (monotonicMs() >= deadline) "租约到期" else "已达重试上限"
-                val reason = "IMS 重注册连续失败 ${failures} 次，$cause，注册已失效"
+                val reason = "IMS 重注册连续失败 $failures 次，$cause，注册已失效"
                 log("❌ $reason")
                 if (!closed.get()) onRegistrationLost?.invoke(reason)
             }
@@ -819,7 +842,7 @@ class ImsSipClient(
             val engine = rtpEngineFactory(dlg.localRtpPort)
             dlg.rtpEngine = engine
 
-            val answerSdp = if (remoteOffer != null && remoteOffer.chosenCodec != null) {
+            val answerSdp = if (remoteOffer?.chosenCodec != null) {
                 val chosen = remoteOffer.chosenCodec
                 dlg.codecName = chosen.type.displayName
                 try {
@@ -909,7 +932,6 @@ class ImsSipClient(
                             reason = "Decline",
                             localTag = dlg.localTag,
                             sdpBody = null,
-                            extraHeaders = emptyList(),
                             fromTcpConn = dlg.incomingTcpConn,
                             udpPeerSrcPort = dlg.incomingUdpSrcPort,
                             udpMyDstPort = dlg.incomingUdpDstPort,
@@ -1085,7 +1107,7 @@ class ImsSipClient(
 
     private fun startRtpFromRemoteSdp(dlg: CallDialog, sdpText: String, isEarlyMedia: Boolean) {
         val parsed = SdpCodec.parseRemoteSdp(sdpText)
-        if (parsed == null || parsed.chosenCodec == null) {
+        if (parsed?.chosenCodec == null) {
             log("⚠️ 无法从远端 SDP 解析出支持的语音编码:\n${sdpText.take(300)}")
             return
         }
@@ -1207,7 +1229,7 @@ class ImsSipClient(
             "UPDATE" -> {
                 val answerSdp = dlg?.lastAnswerSdp
                 if (msg.body.isNotEmpty() && answerSdp != null) {
-                    sendInviteResponse(msg, 200, "OK", dlg.localTag, answerSdp, emptyList(), fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
+                    sendInviteResponse(msg, 200, "OK", dlg.localTag, answerSdp, fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
                 } else {
                     sendSipResponse(msg, 200, "OK", fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
                 }
@@ -1219,7 +1241,7 @@ class ImsSipClient(
                     if (dlg.state != CallState.INCOMING_RINGING) return@synchronized
                     stopOkRetransmit(dlg)
                     dlg.incomingInviteMsg?.let { inv ->
-                        sendInviteResponse(inv, 487, "Request Terminated", dlg.localTag, null, emptyList(), fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
+                        sendInviteResponse(inv, 487, "Request Terminated", dlg.localTag, null, fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
                     }
                     activeDialog = null
                     try { dlg.rtpEngine?.close() } catch (_: Throwable) {}
@@ -1353,13 +1375,12 @@ class ImsSipClient(
         reason: String,
         localTag: String,
         sdpBody: String?,
-        extraHeaders: List<String>,
         fromTcpConn: EspTunnel.TcpConn?,
         udpPeerSrcPort: Int,
         udpMyDstPort: Int,
         viaInnerIpsec: Boolean
     ) {
-        val bytes = buildInviteResponseBytes(req, code, reason, localTag, sdpBody, extraHeaders)
+        val bytes = buildInviteResponseBytes(req, code, reason, localTag, sdpBody, emptyList())
         sendRawSipResponse(bytes, fromTcpConn, udpPeerSrcPort, udpMyDstPort, viaInnerIpsec)
     }
 
@@ -1832,11 +1853,9 @@ class ImsSipClient(
         username: String,
         realm: String,
         resBytes: ByteArray,
-        method: String,
         uri: String,
         nonce: String,
         qop: String?,
-        nc: String,
         cnonce: String
     ): String {
         val ha1Input = ByteArrayOutputStream().apply {
@@ -1844,9 +1863,9 @@ class ImsSipClient(
             write(resBytes)
         }.toByteArray()
         val ha1 = md5HexLower(ha1Input)
-        val ha2 = md5HexLower("$method:$uri".toByteArray(Charsets.ISO_8859_1))
+        val ha2 = md5HexLower("REGISTER:$uri".toByteArray(Charsets.ISO_8859_1))
         return if (!qop.isNullOrBlank() && qop.contains("auth")) {
-            md5HexLower("$ha1:$nonce:$nc:$cnonce:auth:$ha2".toByteArray(Charsets.ISO_8859_1))
+            md5HexLower("$ha1:$nonce:$REGISTER_DIGEST_NC:$cnonce:auth:$ha2".toByteArray(Charsets.ISO_8859_1))
         } else {
             md5HexLower("$ha1:$nonce:$ha2".toByteArray(Charsets.ISO_8859_1))
         }

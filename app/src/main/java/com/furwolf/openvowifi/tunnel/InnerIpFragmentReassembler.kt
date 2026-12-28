@@ -24,7 +24,24 @@ internal class InnerIpFragmentReassembler(
         val protocol: Int,
         val srcAddr: InetAddress,
         val payload: ByteArray
-    )
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is ReassembledPacket) return false
+            return version == other.version &&
+                protocol == other.protocol &&
+                srcAddr == other.srcAddr &&
+                payload.contentEquals(other.payload)
+        }
+
+        override fun hashCode(): Int {
+            var result = version
+            result = 31 * result + protocol
+            result = 31 * result + srcAddr.hashCode()
+            result = 31 * result + payload.contentHashCode()
+            return result
+        }
+    }
 
     private data class FragmentKey(
         val version: Int,
@@ -264,15 +281,15 @@ internal class InnerIpFragmentReassembler(
         if (entry.bufferedBytes != totalLen) return null
 
         var cursor = 0
-        for ((offset, chunk) in entry.fragments) {
+        for (offset in entry.fragments.keys) {
             if (offset != cursor) return null
-            cursor += chunk.size
+            cursor += entry.fragments.getValue(offset).size
         }
         if (cursor != totalLen) return null
 
         val assembled = ByteArray(totalLen)
         var pos = 0
-        for ((_, chunk) in entry.fragments) {
+        for (chunk in entry.fragments.values) {
             System.arraycopy(chunk, 0, assembled, pos, chunk.size)
             pos += chunk.size
         }

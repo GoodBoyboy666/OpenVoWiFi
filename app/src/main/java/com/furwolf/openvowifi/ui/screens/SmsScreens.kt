@@ -1,6 +1,5 @@
 package com.furwolf.openvowifi.ui.screens
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -76,20 +75,22 @@ import com.furwolf.openvowifi.data.ConversationSummary
 import com.furwolf.openvowifi.data.SmsMessageEntity
 import com.furwolf.openvowifi.data.SmsRepository
 import com.furwolf.openvowifi.ims.Sms3gppCodec
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private val fmtToday = SimpleDateFormat("HH:mm", Locale.getDefault())
-private val fmtOther = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
-private val fmtDay = SimpleDateFormat("yyyyMMdd", Locale.getDefault())
+private val fmtToday = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+private val fmtOther = DateTimeFormatter.ofPattern("MM-dd HH:mm", Locale.ROOT)
 
 private fun formatSmsTime(tsMs: Long): String {
-    val d = Date(tsMs)
-    return if (fmtDay.format(d) == fmtDay.format(Date())) fmtToday.format(d) else fmtOther.format(d)
+    val zone = ZoneId.systemDefault()
+    val dateTime = Instant.ofEpochMilli(tsMs).atZone(zone)
+    val formatter = if (dateTime.toLocalDate() == LocalDate.now(zone)) fmtToday else fmtOther
+    return dateTime.format(formatter.withLocale(Locale.getDefault()))
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SmsInboxScreen(
     conversations: List<ConversationSummary>,
@@ -223,7 +224,6 @@ fun SmsInboxScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ConversationCard(
     conv: ConversationSummary,
@@ -332,7 +332,7 @@ private fun ConversationCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SmsChatScreen(
     peer: String,
@@ -513,7 +513,6 @@ fun SmsChatScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatBubbleItem(
     msg: SmsMessageEntity,
@@ -591,13 +590,16 @@ private fun ChatBubbleItem(
             )
             if (isOut) {
                 Spacer(Modifier.width(5.dp))
-                val (icon, label, tint) = when (msg.status) {
+                val statusDisplay = when (msg.status) {
                     SmsRepository.STATUS_SENDING -> Triple(Icons.Rounded.Schedule, "发送中", MaterialTheme.colorScheme.onSurfaceVariant)
                     SmsRepository.STATUS_ACCEPTED -> Triple(Icons.Rounded.Check, "已提交", MaterialTheme.colorScheme.onSurfaceVariant)
                     SmsRepository.STATUS_DELIVERED -> Triple(Icons.Rounded.DoneAll, "已送达", Color(0xFF198754))
                     SmsRepository.STATUS_FAILED -> Triple(Icons.Rounded.ErrorOutline, "发送失败", MaterialTheme.colorScheme.error)
                     else -> Triple(Icons.Rounded.Check, msg.status, MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                val icon = statusDisplay.first
+                val label = statusDisplay.second
+                val tint = statusDisplay.third
                 Icon(
                     imageVector = icon,
                     contentDescription = label,

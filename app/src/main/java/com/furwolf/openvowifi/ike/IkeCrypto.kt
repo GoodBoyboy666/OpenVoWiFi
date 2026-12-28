@@ -93,7 +93,32 @@ object IkeCrypto {
         val skEr: ByteArray,
         val skPi: ByteArray,
         val skPr: ByteArray
-    )
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is IkeSaKeys) return false
+            return suite == other.suite &&
+                skD.contentEquals(other.skD) &&
+                skAi.contentEquals(other.skAi) &&
+                skAr.contentEquals(other.skAr) &&
+                skEi.contentEquals(other.skEi) &&
+                skEr.contentEquals(other.skEr) &&
+                skPi.contentEquals(other.skPi) &&
+                skPr.contentEquals(other.skPr)
+        }
+
+        override fun hashCode(): Int {
+            var result = suite.hashCode()
+            result = 31 * result + skD.contentHashCode()
+            result = 31 * result + skAi.contentHashCode()
+            result = 31 * result + skAr.contentHashCode()
+            result = 31 * result + skEi.contentHashCode()
+            result = 31 * result + skEr.contentHashCode()
+            result = 31 * result + skPi.contentHashCode()
+            result = 31 * result + skPr.contentHashCode()
+            return result
+        }
+    }
 
     data class NegotiatedChildSuite(
         val encrId: Int,
@@ -129,7 +154,30 @@ object IkeCrypto {
         val integI: ByteArray, // 出站完整性密钥
         val encrR: ByteArray, // 入站解密密钥 (+4B salt if GCM)
         val integR: ByteArray // 入站完整性密钥
-    )
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is ChildSaKeys) return false
+            return suite == other.suite &&
+                spiI.contentEquals(other.spiI) &&
+                spiR.contentEquals(other.spiR) &&
+                encrI.contentEquals(other.encrI) &&
+                integI.contentEquals(other.integI) &&
+                encrR.contentEquals(other.encrR) &&
+                integR.contentEquals(other.integR)
+        }
+
+        override fun hashCode(): Int {
+            var result = suite.hashCode()
+            result = 31 * result + spiI.contentHashCode()
+            result = 31 * result + spiR.contentHashCode()
+            result = 31 * result + encrI.contentHashCode()
+            result = 31 * result + integI.contentHashCode()
+            result = 31 * result + encrR.contentHashCode()
+            result = 31 * result + integR.contentHashCode()
+            return result
+        }
+    }
 
     /**
      * 派生 Child SA (ESP) 密钥材料 (RFC 7296 Section 2.17):
@@ -152,8 +200,8 @@ object IkeCrypto {
         val total = (encrLen + integLen) * 2
         val km = prfPlus(ikeKeys.suite.prfId, ikeKeys.skD, seed, total)
 
-        var pos = 0
-        val encrI = km.copyOfRange(pos, pos + encrLen); pos += encrLen
+        val encrI = km.copyOfRange(0, encrLen)
+        var pos = encrLen
         val integI = km.copyOfRange(pos, pos + integLen); pos += integLen
         val encrR = km.copyOfRange(pos, pos + encrLen); pos += encrLen
         val integR = km.copyOfRange(pos, pos + integLen)
@@ -162,7 +210,6 @@ object IkeCrypto {
     }
 
     class DhKeyPair(
-        val group: Int,
         val publicKeyBytes: ByteArray,
         private val modpPrime: BigInteger? = null,
         private val modpPriv: BigInteger? = null,
@@ -197,17 +244,17 @@ object IkeCrypto {
 
     fun generateDhKeyPair(group: Int): DhKeyPair {
         return when (group) {
-            DH_GROUP_2 -> generateModp(group, MODP_1024_P, 128)
-            DH_GROUP_14 -> generateModp(group, MODP_2048_P, 256)
-            DH_GROUP_15 -> generateModp(group, MODP_3072_P, 384)
-            DH_GROUP_16 -> generateModp(group, MODP_4096_P, 512)
-            DH_GROUP_19 -> generateEcp(group, "secp256r1", 32)
-            DH_GROUP_20 -> generateEcp(group, "secp384r1", 48)
+            DH_GROUP_2 -> generateModp(MODP_1024_P, 128)
+            DH_GROUP_14 -> generateModp(MODP_2048_P, 256)
+            DH_GROUP_15 -> generateModp(MODP_3072_P, 384)
+            DH_GROUP_16 -> generateModp(MODP_4096_P, 512)
+            DH_GROUP_19 -> generateEcp("secp256r1", 32)
+            DH_GROUP_20 -> generateEcp("secp384r1", 48)
             else -> throw UnsupportedOperationException("暂不支持 DH Group $group")
         }
     }
 
-    private fun generateModp(group: Int, primeHex: String, byteLen: Int): DhKeyPair {
+    private fun generateModp(primeHex: String, byteLen: Int): DhKeyPair {
         val p = BigInteger(primeHex, 16)
         val g = BigInteger.valueOf(2)
         val privBytes = ByteArray(minOf(byteLen, 64))
@@ -216,7 +263,6 @@ object IkeCrypto {
         val priv = BigInteger(1, privBytes)
         val pub = g.modPow(priv, p)
         return DhKeyPair(
-            group = group,
             publicKeyBytes = toFixedLengthUnsigned(pub, byteLen),
             modpPrime = p,
             modpPriv = priv,
@@ -224,7 +270,7 @@ object IkeCrypto {
         )
     }
 
-    private fun generateEcp(group: Int, curveName: String, coordLen: Int): DhKeyPair {
+    private fun generateEcp(curveName: String, coordLen: Int): DhKeyPair {
         val kpg = KeyPairGenerator.getInstance("EC")
         kpg.initialize(ECGenParameterSpec(curveName), random)
         val kp = kpg.generateKeyPair()
@@ -235,7 +281,6 @@ object IkeCrypto {
         System.arraycopy(x, 0, pubBytes, 0, coordLen)
         System.arraycopy(y, 0, pubBytes, coordLen, coordLen)
         return DhKeyPair(
-            group = group,
             publicKeyBytes = pubBytes,
             ecPair = kp,
             ecCoordLen = coordLen
@@ -282,13 +327,15 @@ object IkeCrypto {
     }
 
     fun computeIntegrityIcv(integId: Int, key: ByteArray, data: ByteArray): ByteArray {
-        val (alg, truncLen) = when (integId) {
+        val integSpec = when (integId) {
             INTEG_AUTH_HMAC_SHA1_96 -> "HmacSHA1" to 12
             INTEG_AUTH_HMAC_SHA2_256_128 -> "HmacSHA256" to 16
             INTEG_AUTH_HMAC_SHA2_384_192 -> "HmacSHA384" to 24
             INTEG_AUTH_HMAC_SHA2_512_256 -> "HmacSHA512" to 32
             else -> throw UnsupportedOperationException("不支持的 INTEG: $integId")
         }
+        val alg = integSpec.first
+        val truncLen = integSpec.second
         val mac = Mac.getInstance(alg)
         mac.init(SecretKeySpec(key, alg))
         return mac.doFinal(data).copyOfRange(0, truncLen)
@@ -341,8 +388,8 @@ object IkeCrypto {
         val totalLen = prfLen + integLen * 2 + encrLen * 2 + prfLen * 2
         val km = prfPlus(suite.prfId, skeyseed, seed, totalLen)
 
-        var pos = 0
-        val skD = km.copyOfRange(pos, pos + prfLen); pos += prfLen
+        val skD = km.copyOfRange(0, prfLen)
+        var pos = prfLen
         val skAi = km.copyOfRange(pos, pos + integLen); pos += integLen
         val skAr = km.copyOfRange(pos, pos + integLen); pos += integLen
         val skEi = km.copyOfRange(pos, pos + encrLen); pos += encrLen

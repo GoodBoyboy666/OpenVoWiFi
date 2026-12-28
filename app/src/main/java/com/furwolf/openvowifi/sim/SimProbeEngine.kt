@@ -20,6 +20,10 @@ import java.util.concurrent.TimeUnit
 
 class SimProbeEngine(private val context: Context) {
 
+    private data class TelephonyTarget(val label: String, val tm: TelephonyManager)
+    private data class AppAuthTarget(val appName: String, val appType: Int)
+    private class AidEntry(val label: String, val aid: ByteArray)
+
     data class Summary(
         var hasCarrierPrivileges: Boolean = false,
         var iccAuthAllowed: Boolean = false,
@@ -131,7 +135,7 @@ class SimProbeEngine(private val context: Context) {
                 PackageManager.GET_SIGNING_CERTIFICATES
             )
             val signers = pkgInfo.signingInfo?.apkContentsSigners
-            if (signers != null && signers.isNotEmpty()) {
+            if (!signers.isNullOrEmpty()) {
                 val certBytes = signers[0].toByteArray()
                 val sha1 = bytesToHex(MessageDigest.getInstance("SHA-1").digest(certBytes))
                 val sha256 = bytesToHex(MessageDigest.getInstance("SHA-256").digest(certBytes))
@@ -154,14 +158,14 @@ class SimProbeEngine(private val context: Context) {
         }
 
         val subManager = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
-        val targets = mutableListOf<Pair<String, TelephonyManager>>()
+        val targets = mutableListOf<TelephonyTarget>()
 
         try {
             val subs = subManager?.activeSubscriptionInfoList
             if (!subs.isNullOrEmpty()) {
                 for (sub in subs) {
                     val label = "卡槽${sub.simSlotIndex + 1} (subId=${sub.subscriptionId}, ${sub.carrierName})"
-                    targets.add(label to defaultTm.createForSubscriptionId(sub.subscriptionId))
+                    targets.add(TelephonyTarget(label, defaultTm.createForSubscriptionId(sub.subscriptionId)))
                 }
             }
         } catch (e: SecurityException) {
@@ -171,7 +175,7 @@ class SimProbeEngine(private val context: Context) {
         }
 
         if (targets.isEmpty()) {
-            targets.add("默认卡槽 (default)" to defaultTm)
+            targets.add(TelephonyTarget("默认卡槽 (default)", defaultTm))
         }
 
         val fakeChallengeBase64 = Base64.encodeToString(
@@ -211,8 +215,8 @@ class SimProbeEngine(private val context: Context) {
 
             // 尝试调用 getIccAuthentication (USIM & ISIM)
             val appTypes = listOf(
-                "USIM" to TelephonyManager.APPTYPE_USIM,
-                "ISIM" to TelephonyManager.APPTYPE_ISIM
+                AppAuthTarget("USIM", TelephonyManager.APPTYPE_USIM),
+                AppAuthTarget("ISIM", TelephonyManager.APPTYPE_ISIM)
             )
             for ((appName, appType) in appTypes) {
                 try {
@@ -352,8 +356,8 @@ class SimProbeEngine(private val context: Context) {
         }
     }
 
-    private fun probeEfDir(session: Session, log: (String) -> Unit): List<Pair<String, ByteArray>> {
-        val found = mutableListOf<Pair<String, ByteArray>>()
+    private fun probeEfDir(session: Session, log: (String) -> Unit): List<AidEntry> {
+        val found = mutableListOf<AidEntry>()
         log("  [2c-1] 尝试通过默认通道读取 EF_DIR (2F00) 发现真实 AID...")
         var channel: Channel? = null
         try {
@@ -376,7 +380,7 @@ class SimProbeEngine(private val context: Context) {
                         if (aid != null) {
                             val hex = bytesToHex(aid)
                             log("    发现 EF_DIR 记录#$rec AID: $hex")
-                            found.add("EF_DIR#$rec" to aid)
+                            found.add(AidEntry("EF_DIR#$rec", aid))
                         }
                     } else if (recSw == "6A83") {
                         break // Record not found
@@ -395,26 +399,28 @@ class SimProbeEngine(private val context: Context) {
 
     private fun probeUsimAndIsim(
         session: Session,
-        discoveredAids: List<Pair<String, ByteArray>>,
+        discoveredAids: List<AidEntry>,
         summary: Summary,
         log: (String) -> Unit
     ) {
         log("  [2c-2] 尝试打开 USIM / ISIM 通道并发送无害 AKA 测试指令...")
-        val candidates = mutableListOf<Pair<String, ByteArray>>()
+        val candidates = mutableListOf<AidEntry>()
         // 优先测试从 EF_DIR 发现的真实 USIM/ISIM AID
-        for ((name, aid) in discoveredAids) {
-            val hex = bytesToHex(aid)
+        for (entry in discoveredAids) {
+            val hex = bytesToHex(entry.aid)
             if (hex.startsWith("A0000000871002") || hex.startsWith("A0000000871004")) {
-                candidates.add(name to aid)
+                candidates.add(entry)
             }
         }
         // 补充标准部分匹配前缀
-        candidates.add("USIM前缀" to AID_USIM_PREFIX)
-        candidates.add("ISIM前缀" to AID_ISIM_PREFIX)
+        candidates.add(AidEntry("USIM前缀", AID_USIM_PREFIX))
+        candidates.add(AidEntry("ISIM前缀", AID_ISIM_PREFIX))
 
         val authApdu = buildFakeAkaAuthenticateApdu()
 
-        for ((label, aid) in candidates) {
+        for (candidate in candidates) {
+            val label = candidate.label
+            val aid = candidate.aid
             var channel: Channel? = null
             try {
                 log("    尝试 [$label] AID=${bytesToHex(aid)}...")
