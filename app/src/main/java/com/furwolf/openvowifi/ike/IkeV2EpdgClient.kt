@@ -73,6 +73,39 @@ class IkeV2EpdgClient {
         private const val CFG_INTERNAL_IP6_DNS = 10
         private const val CFG_P_CSCF_IP4_ADDRESS = 20
         private const val CFG_P_CSCF_IP6_ADDRESS = 21
+
+        private const val FLAG_RESPONSE = 0x20
+        private const val AUTH_METHOD_SHARED_KEY_MIC = 2
+
+        internal fun computeMskAuthMac(
+            prfId: Int,
+            skP: ByteArray,
+            realMessage: ByteArray,
+            peerNonce: ByteArray,
+            idBody: ByteArray,
+            msk: ByteArray
+        ): ByteArray {
+            val prfIdHash = IkeCrypto.prf(prfId, skP, idBody)
+            val signedOctets = realMessage + peerNonce + prfIdHash
+            val authKey = IkeCrypto.prf(prfId, msk, "Key Pad for IKEv2".toByteArray(Charsets.US_ASCII))
+            return IkeCrypto.prf(prfId, authKey, signedOctets)
+        }
+
+        internal fun verifyResponderMskAuth(
+            prfId: Int,
+            skPr: ByteArray,
+            realMessage2: ByteArray,
+            ni: ByteArray,
+            responderIdBody: ByteArray,
+            msk: ByteArray,
+            authPayloadBody: ByteArray
+        ): Boolean {
+            if (msk.size != 64 || responderIdBody.size < 4 || authPayloadBody.size <= 4) return false
+            if ((authPayloadBody[0].toInt() and 0xFF) != AUTH_METHOD_SHARED_KEY_MIC) return false
+            val expectedAuthMac = computeMskAuthMac(prfId, skPr, realMessage2, ni, responderIdBody, msk)
+            val actualAuthMac = authPayloadBody.copyOfRange(4, authPayloadBody.size)
+            return MessageDigest.isEqual(actualAuthMac, expectedAuthMac)
+        }
     }
 
     data class LiveEpdgTunnel(
@@ -107,7 +140,7 @@ class IkeV2EpdgClient {
         val failureReason: String = ""
     )
 
-    private data class Payload(val type: Int, val body: ByteArray)
+    internal data class Payload(val type: Int, val body: ByteArray)
 
     private data class AuthAttemptConfig(
         val label: String,
@@ -660,7 +693,7 @@ class IkeV2EpdgClient {
         }
     }
 
-    private fun responderAuthFailure(
+    internal fun responderAuthFailure(
         ikeKeys: IkeCrypto.IkeSaKeys,
         realMessage2: ByteArray,
         ni: ByteArray,
@@ -671,15 +704,104 @@ class IkeV2EpdgClient {
         val validMsk = msk?.takeIf { it.size == 64 } ?: return "服务端最终 AUTH 校验缺少有效 MSK"
         if (responderIdrBody == null || responderIdrBody.size < 4) return "服务端 IDr 缺失或长度异常"
         if (authBody == null) return "服务端最终 AUTH 载荷缺失或重复"
-        if (authBody.size <= 4 || (authBody[0].toInt() and 0xFF) != 2) return "服务端最终 AUTH 长度或认证方法错误"
+        if (authBody.size <= 4 || (authBody[0].toInt() and 0xFF) != AUTH_METHOD_SHARED_KEY_MIC) {
+            return "服务端最终 AUTH 长度或认证方法错误"
+        }
+        val ok = verifyResponderMskAuth(
+            prfId = ikeKeys.suite.prfId,
+            skPr = ikeKeys.skPr,
+            realMessage2 = realMessage2,
+            ni = ni,
+            responderIdBody = responderIdrBody,
+            msk = validMsk,
+            authPayloadBody = authBody
+        )
+        return if (ok) null else "服务端最终 MSK AUTH 校验失败"
+    }
 
-        val prfId = ikeKeys.suite.prfId
-        val prfIdr = IkeCrypto.prf(prfId, ikeKeys.skPr, responderIdrBody)
-        val responderSignedOctets = realMessage2 + ni + prfIdr
-        val authKey = IkeCrypto.prf(prfId, validMsk, "Key Pad for IKEv2".toByteArray(Charsets.US_ASCII))
-        val expectedAuthMac = IkeCrypto.prf(prfId, authKey, responderSignedOctets)
-        val actualAuthMac = authBody.copyOfRange(4, authBody.size)
-        return if (MessageDigest.isEqual(actualAuthMac, expectedAuthMac)) null else "服务端最终 MSK AUTH 校验失败"
+    internal class EncryptedResponseAssembler(
+        private val keys: IkeCrypto.IkeSaKeys,
+        private val spiI: ByteArray,
+        private val spiR: ByteArray,
+        private val exchangeType: Int,
+        private val messageId: Int,
+        private val log: (String) -> Unit
+    ) {
+        private val fragMap = mutableMapOf<Int, ByteArray>()
+        private var totalFrags = -1
+        private var firstInnerFromFrag1 = PL_NONE
+
+        fun feed(unwrapped: ByteArray): List<Payload>? {
+            if (unwrapped.size < 28) {
+                log("    ⚠️ IKE 报文过短 (${unwrapped.size}B)")
+                return null
+            }
+            val ikeLen = readInt32Static(unwrapped, 24)
+            if (ikeLen !in 28..unwrapped.size) {
+                log("    ⚠️ IKE 长度越界 (声明 ${ikeLen}B，实收 ${unwrapped.size}B)")
+                return null
+            }
+            val raw = if (ikeLen < unwrapped.size) unwrapped.copyOf(ikeLen) else unwrapped
+            if (!raw.copyOfRange(0, 8).contentEquals(spiI) || !raw.copyOfRange(8, 16).contentEquals(spiR)) {
+                log("    ⚠️ IKE SPI 不匹配")
+                return null
+            }
+            val respExchange = raw[18].toInt() and 0xFF
+            val flags = raw[19].toInt() and 0xFF
+            val respMsgId = readInt32Static(raw, 20)
+            if (respExchange != exchangeType || (flags and FLAG_RESPONSE) == 0 || respMsgId != messageId) {
+                log("    ⚠️ IKE 响应头不匹配 (exchange=$respExchange/$exchangeType, flags=0x${flags.toString(16)}, msgId=$respMsgId/$messageId)")
+                return null
+            }
+
+            val nextPl = raw[16].toInt() and 0xFF
+            if (nextPl != PL_SK && nextPl != PL_SKF) {
+                log("    ⚠️ 忽略非加密明文 IKE 响应 (nextPl=$nextPl)")
+                return null
+            }
+            val headerEnd = if (nextPl == PL_SK) 32 else 36
+            if (ikeLen <= headerEnd || readUInt16Static(raw, 30) != ikeLen - 28) {
+                log("    ⚠️ SK/SKF 载荷长度不匹配 (nextPl=$nextPl, ikeLen=$ikeLen)")
+                return null
+            }
+            var innerFirst = raw[28].toInt() and 0xFF
+            var plain = try {
+                IkeCrypto.decryptSkOrSkfPayload(keys, raw, headerEnd)
+            } catch (error: Exception) {
+                log("    ⚠️ IKE 响应解密或 ICV 校验失败，已忽略 (${error.javaClass.simpleName})")
+                return null
+            }
+            if (nextPl == PL_SKF) {
+                val fragNum = readUInt16Static(raw, 32)
+                val total = readUInt16Static(raw, 34)
+                if (total !in 1..64 || fragNum !in 1..total) {
+                    log("    ⚠️ SKF 分片编号或总数越界 ($fragNum/$total)")
+                    return null
+                }
+                log("    收到 IKEv2 分片 (SKF) $fragNum/$total (${plain.size}B 明文)")
+                if (total != totalFrags) {
+                    fragMap.clear()
+                    firstInnerFromFrag1 = PL_NONE
+                    totalFrags = total
+                }
+                if (fragNum == 1) firstInnerFromFrag1 = innerFirst
+                fragMap[fragNum] = plain
+                if (fragMap.size != total) return null
+
+                val combined = ByteArrayOutputStream()
+                for (index in 1..total) combined.write(fragMap.getValue(index))
+                innerFirst = firstInnerFromFrag1
+                plain = combined.toByteArray()
+                fragMap.clear()
+                log("    ✅ IKEv2 分片重组完成 (共 $total 片, ${plain.size}B)")
+            }
+            val payloads = parsePayloadsStatic(innerFirst, plain, 0, plain.size)
+            if (payloads == null) {
+                log("    ⚠️ IKE 内层载荷解析失败 (首类型=$innerFirst, ${plain.size}B)")
+                return null
+            }
+            return payloads
+        }
     }
 
     /**
@@ -711,9 +833,7 @@ class IkeV2EpdgClient {
         )
 
         val wireBytes = wrapUdpWire(packet, addNonEspMarker)
-        val fragMap = mutableMapOf<Int, ByteArray>()
-        var totalFrags = -1
-        var firstInnerFromFrag1 = PL_NONE
+        val assembler = EncryptedResponseAssembler(keys, spiI, spiR, exchangeType, messageId, log)
 
         for (retry in 1..2) {
             socket.send(DatagramPacket(wireBytes, wireBytes.size, remoteAddr, port))
@@ -728,75 +848,8 @@ class IkeV2EpdgClient {
                 }
                 if (dp.length <= 1) continue
                 val unwrapped = unwrapUdpWire(buf.copyOfRange(0, dp.length), addNonEspMarker)
-                if (unwrapped.size < 28) {
-                    log("    ⚠️ IKE 报文过短 (${unwrapped.size}B)")
-                    continue
-                }
-                val ikeLen = readInt32(unwrapped, 24)
-                if (ikeLen !in 28..unwrapped.size) {
-                    log("    ⚠️ IKE 长度越界 (声明 ${ikeLen}B，实收 ${unwrapped.size}B)")
-                    continue
-                }
-                val raw = if (ikeLen < unwrapped.size) unwrapped.copyOf(ikeLen) else unwrapped
-                if (!raw.copyOfRange(0, 8).contentEquals(spiI) || !raw.copyOfRange(8, 16).contentEquals(spiR)) {
-                    log("    ⚠️ IKE SPI 不匹配")
-                    continue
-                }
-                val respExchange = raw[18].toInt() and 0xFF
-                val flags = raw[19].toInt() and 0xFF
-                val respMsgId = readInt32(raw, 20)
-                if (respExchange != exchangeType || (flags and 0x20) == 0 || respMsgId != messageId) {
-                    log("    ⚠️ IKE 响应头不匹配 (exchange=$respExchange/$exchangeType, flags=0x${flags.toString(16)}, msgId=$respMsgId/$messageId)")
-                    continue
-                }
-
-                val nextPl = raw[16].toInt() and 0xFF
-                if (nextPl != PL_SK && nextPl != PL_SKF) {
-                    log("    ⚠️ 忽略非加密明文 IKE 响应 (nextPl=$nextPl)")
-                    continue
-                }
-                val headerEnd = if (nextPl == PL_SK) 32 else 36
-                if (ikeLen <= headerEnd || readUInt16(raw, 30) != ikeLen - 28) {
-                    log("    ⚠️ SK/SKF 载荷长度不匹配 (nextPl=$nextPl, ikeLen=$ikeLen)")
-                    continue
-                }
-                var innerFirst = raw[28].toInt() and 0xFF
-                var plain = try {
-                    IkeCrypto.decryptSkOrSkfPayload(keys, raw, headerEnd)
-                } catch (error: Exception) {
-                    log("    ⚠️ IKE 响应解密或 ICV 校验失败，已忽略 (${error.javaClass.simpleName})")
-                    continue
-                }
-                if (nextPl == PL_SKF) {
-                    val fragNum = readUInt16(raw, 32)
-                    val total = readUInt16(raw, 34)
-                    if (total !in 1..64 || fragNum !in 1..total) {
-                        log("    ⚠️ SKF 分片编号或总数越界 ($fragNum/$total)")
-                        continue
-                    }
-                    log("    收到 IKEv2 分片 (SKF) $fragNum/$total (${plain.size}B 明文)")
-                    if (total != totalFrags) {
-                        fragMap.clear()
-                        firstInnerFromFrag1 = PL_NONE
-                        totalFrags = total
-                    }
-                    if (fragNum == 1) firstInnerFromFrag1 = innerFirst
-                    fragMap[fragNum] = plain
-                    if (fragMap.size != total) continue
-
-                    val combined = ByteArrayOutputStream()
-                    for (index in 1..total) combined.write(fragMap.getValue(index))
-                    innerFirst = firstInnerFromFrag1
-                    plain = combined.toByteArray()
-                    fragMap.clear()
-                    log("    ✅ IKEv2 分片重组完成 (共 $total 片, ${plain.size}B)")
-                }
-                val payloads = parsePayloads(innerFirst, plain, 0, plain.size)
-                if (payloads == null) {
-                    log("    ⚠️ IKE 内层载荷解析失败 (首类型=$innerFirst, ${plain.size}B)")
-                    continue
-                }
-                return payloads
+                val payloads = assembler.feed(unwrapped)
+                if (payloads != null) return payloads
             }
             if (retry == 1) log("    ↻ 等待响应超时，重发报文 (msgId=$messageId)...")
         }
@@ -888,20 +941,8 @@ class IkeV2EpdgClient {
         return payloads[0].type to out.toByteArray()
     }
 
-    private fun parsePayloads(firstType: Int, data: ByteArray, startOffset: Int, endOffset: Int): List<Payload>? {
-        val list = mutableListOf<Payload>()
-        var curType = firstType
-        var pos = startOffset
-        while (curType != PL_NONE && pos + 4 <= endOffset) {
-            val nextType = data[pos].toInt() and 0xFF
-            val len = readUInt16(data, pos + 2)
-            if (len < 4 || pos + len > endOffset) return null
-            list.add(Payload(curType, data.copyOfRange(pos + 4, pos + len)))
-            pos += len
-            curType = nextType
-        }
-        return if (curType == PL_NONE && pos == endOffset) list else null
-    }
+    private fun parsePayloads(firstType: Int, data: ByteArray, startOffset: Int, endOffset: Int): List<Payload>? =
+        parsePayloadsStatic(firstType, data, startOffset, endOffset)
 
     /**
      * 构造兼容性最广的 IKE_SA_INIT SAi1 提议（CBC 套件 + AES-GCM 套件）
@@ -1131,7 +1172,7 @@ class IkeV2EpdgClient {
         return out.toByteArray()
     }
 
-    private fun parseChosenChildProposal(saBody: ByteArray): Pair<IkeCrypto.NegotiatedChildSuite, ByteArray> {
+    internal fun parseChosenChildProposal(saBody: ByteArray): Pair<IkeCrypto.NegotiatedChildSuite, ByteArray> {
         require(saBody.size >= 12) { "Child SA 提案长度不足 12 字节" }
         val spiSize = saBody[6].toInt() and 0xFF
         require(spiSize == 4) { "ESP SPI 必须为 4 字节，实际为 $spiSize 字节" }
@@ -1319,12 +1360,31 @@ class IkeV2EpdgClient {
         return "${user.take(6)}******${user.takeLast(3)}$domain"
     }
 
-    private fun readUInt16(data: ByteArray, offset: Int): Int =
-        ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+    private fun readUInt16(data: ByteArray, offset: Int): Int = readUInt16Static(data, offset)
 
-    private fun readInt32(data: ByteArray, offset: Int): Int =
-        ((data[offset].toInt() and 0xFF) shl 24) or
-            ((data[offset + 1].toInt() and 0xFF) shl 16) or
-            ((data[offset + 2].toInt() and 0xFF) shl 8) or
-            (data[offset + 3].toInt() and 0xFF)
+    private fun readInt32(data: ByteArray, offset: Int): Int = readInt32Static(data, offset)
 }
+
+private fun parsePayloadsStatic(firstType: Int, data: ByteArray, startOffset: Int, endOffset: Int): List<IkeV2EpdgClient.Payload>? {
+    val list = mutableListOf<IkeV2EpdgClient.Payload>()
+    var curType = firstType
+    var pos = startOffset
+    while (curType != 0 && pos + 4 <= endOffset) {
+        val nextType = data[pos].toInt() and 0xFF
+        val len = readUInt16Static(data, pos + 2)
+        if (len < 4 || pos + len > endOffset) return null
+        list.add(IkeV2EpdgClient.Payload(curType, data.copyOfRange(pos + 4, pos + len)))
+        pos += len
+        curType = nextType
+    }
+    return if (curType == 0 && pos == endOffset) list else null
+}
+
+private fun readUInt16Static(data: ByteArray, offset: Int): Int =
+    ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+
+private fun readInt32Static(data: ByteArray, offset: Int): Int =
+    ((data[offset].toInt() and 0xFF) shl 24) or
+        ((data[offset + 1].toInt() and 0xFF) shl 16) or
+        ((data[offset + 2].toInt() and 0xFF) shl 8) or
+        (data[offset + 3].toInt() and 0xFF)

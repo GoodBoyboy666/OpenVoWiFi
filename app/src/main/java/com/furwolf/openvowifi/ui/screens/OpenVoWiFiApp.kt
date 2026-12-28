@@ -378,7 +378,11 @@ private fun OpenVoWiFiTopBar(
                 shape = RoundedCornerShape(20.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isOnline) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    containerColor = when {
+                        isOnline -> MaterialTheme.colorScheme.error
+                        isConnecting -> MaterialTheme.colorScheme.secondary
+                        else -> MaterialTheme.colorScheme.primary
+                    },
                     contentColor = Color.White
                 ),
                 modifier = Modifier.padding(end = 10.dp)

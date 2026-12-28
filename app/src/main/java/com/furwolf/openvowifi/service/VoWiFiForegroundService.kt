@@ -148,6 +148,18 @@ class VoWiFiForegroundService : Service() {
             }
             context.startService(intent)
         }
+
+        internal fun computeReconnectBackoffSec(attempt: Int): Long =
+            minOf(30L, 3L shl (attempt - 1).coerceIn(0, 4))
+
+        internal fun isIncomingCallActionValid(
+            activeCall: ImsSipClient.ActiveCallInfo?,
+            expectedCallId: String?
+        ): Boolean {
+            if (activeCall == null || activeCall.state != ImsSipClient.CallState.INCOMING_RINGING) return false
+            if (!expectedCallId.isNullOrBlank() && activeCall.callId != expectedCallId) return false
+            return true
+        }
     }
 
     private lateinit var repo: SmsRepository
@@ -923,7 +935,7 @@ class VoWiFiForegroundService : Service() {
             if (!isCurrent(fromGen)) return
             val nextGen = sessionGen.incrementAndGet()
             reconnectAttempt++
-            val delaySec = minOf(30L, 3L shl (reconnectAttempt - 1).coerceAtMost(4))
+            val delaySec = computeReconnectBackoffSec(reconnectAttempt)
             val status = "连接断开，${delaySec}s 后重连 (#$reconnectAttempt)"
             detachResources()
             updateState(ConnState.CONNECTING, status, "")

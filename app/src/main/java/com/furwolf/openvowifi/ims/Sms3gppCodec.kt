@@ -145,7 +145,7 @@ object Sms3gppCodec {
         return standalone
     }
 
-    private fun splitUcs2ByCodePoints(text: String, maxBytesPerPart: Int): List<ByteArray> {
+    internal fun splitUcs2ByCodePoints(text: String, maxBytesPerPart: Int): List<ByteArray> {
         val parts = mutableListOf<ByteArray>()
         var start = 0
         var index = 0
@@ -279,10 +279,24 @@ object Sms3gppCodec {
             val textLen = udl - udhSkip
             if (alphabet == 1) return String(ud, udhSkip, textLen, Charsets.UTF_8)
             require(textLen % 2 == 0) { "Odd UCS-2 payload length" }
-            return Charsets.UTF_16BE.newDecoder()
+            val decoded = Charsets.UTF_16BE.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
                 .decode(ByteBuffer.wrap(ud, udhSkip, textLen)).toString()
+            var idx = 0
+            while (idx < decoded.length) {
+                val ch = decoded[idx]
+                if (Character.isHighSurrogate(ch)) {
+                    require(idx + 1 < decoded.length && Character.isLowSurrogate(decoded[idx + 1])) {
+                        "Unpaired high surrogate in UTF-16BE"
+                    }
+                    idx += 2
+                } else {
+                    require(!Character.isLowSurrogate(ch)) { "Unpaired low surrogate in UTF-16BE" }
+                    idx++
+                }
+            }
+            return decoded
         }
 
         val requiredBytes = (udl * 7 + 7) / 8
