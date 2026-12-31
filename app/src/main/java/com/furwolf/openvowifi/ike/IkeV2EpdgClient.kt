@@ -7,9 +7,11 @@ import com.furwolf.openvowifi.util.HexUtils
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
@@ -76,6 +78,144 @@ class IkeV2EpdgClient {
 
         private const val FLAG_RESPONSE = 0x20
         private const val AUTH_METHOD_SHARED_KEY_MIC = 2
+
+        internal const val PORT_IKE = 500
+        internal const val PORT_NAT_T = 4500
+        internal const val MAX_EPDG_ADDRESS_CANDIDATES = 3
+        private const val IKE_SA_INIT_TIMEOUT_MS = 4500
+        private const val IKE_AUTH_TIMEOUT_MS = 7000
+        private const val DNS_FALLBACK_TIMEOUT_MS = 2500
+        private val FALLBACK_DNS_SERVERS = listOf("1.1.1.1", "8.8.8.8")
+        internal const val DNS_TYPE_A = 1
+        internal const val DNS_TYPE_AAAA = 28
+
+        internal fun normalizeEpdgHost(rawHost: String): String =
+            rawHost.trim().removeSurrounding("[", "]").trimEnd('.')
+
+        internal fun isIpLiteral(host: String): Boolean {
+            if (host.isEmpty()) return false
+            if (host.contains(':')) return true
+            val parts = host.split('.')
+            if (parts.size != 4) return false
+            return parts.all { part ->
+                val v = part.toIntOrNull()
+                v != null && v in 0..255 && part == v.toString()
+            }
+        }
+
+        /**
+         * 去重并挑选最多 [maxCandidates] 个候选 ePDG 地址：
+         * - 优先 IPv4，若同时存在 IPv4 与 IPv6 且上限 >= 2，则至少保留 1 个 IPv6 作为双栈兜底。
+         */
+        internal fun selectCandidateEpdgAddresses(
+            resolved: List<InetAddress>,
+            maxCandidates: Int = MAX_EPDG_ADDRESS_CANDIDATES
+        ): List<InetAddress> {
+            if (resolved.isEmpty() || maxCandidates <= 0) return emptyList()
+            val deduped = LinkedHashMap<String, InetAddress>()
+            for (addr in resolved) {
+                val key = addr.hostAddress ?: continue
+                if (!deduped.containsKey(key)) {
+                    deduped[key] = addr
+                }
+            }
+            val unique = deduped.values.toList()
+            val ipv4 = unique.filterIsInstance<Inet4Address>()
+            val ipv6 = unique.filter { it !is Inet4Address }
+            return when {
+                ipv4.isEmpty() -> ipv6.take(maxCandidates)
+                ipv6.isEmpty() -> ipv4.take(maxCandidates)
+                maxCandidates == 1 -> listOf(ipv4[0])
+                ipv4.size >= maxCandidates -> ipv4.take(maxCandidates - 1) + ipv6.take(1)
+                else -> (ipv4 + ipv6).take(maxCandidates)
+            }
+        }
+
+        internal fun buildDnsQueryPacket(txId: Int, domain: String, qType: Int): ByteArray {
+            val out = ByteArrayOutputStream()
+            // Header: ID, Flags=0x0100 (RD=1), QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+            out.write((txId ushr 8) and 0xFF)
+            out.write(txId and 0xFF)
+            out.write(0x01); out.write(0x00)
+            out.write(0x00); out.write(0x01)
+            out.write(0x00); out.write(0x00)
+            out.write(0x00); out.write(0x00)
+            out.write(0x00); out.write(0x00)
+            // Question QNAME
+            for (label in domain.trimEnd('.').split('.')) {
+                if (label.isEmpty()) continue
+                val bytes = label.toByteArray(Charsets.US_ASCII)
+                require(bytes.size <= 63) { "DNS label 过长: $label" }
+                out.write(bytes.size)
+                out.write(bytes)
+            }
+            out.write(0x00)
+            // QTYPE & QCLASS=IN(1)
+            out.write((qType ushr 8) and 0xFF)
+            out.write(qType and 0xFF)
+            out.write(0x00); out.write(0x01)
+            return out.toByteArray()
+        }
+
+        internal fun parseDnsResponseAddresses(
+            response: ByteArray,
+            expectedTxId: Int,
+            expectedQType: Int
+        ): List<InetAddress> {
+            if (response.size < 12) return emptyList()
+            val txId = readUInt16Static(response, 0)
+            if (txId != (expectedTxId and 0xFFFF)) return emptyList()
+            val flags = readUInt16Static(response, 2)
+            val isResponse = (flags and 0x8000) != 0
+            val rcode = flags and 0x000F
+            if (!isResponse || rcode != 0) return emptyList()
+
+            val qdCount = readUInt16Static(response, 4)
+            val anCount = readUInt16Static(response, 6)
+            var pos = 12
+
+            repeat(qdCount) {
+                pos = skipDnsName(response, pos)
+                if (pos < 0 || pos + 4 > response.size) return emptyList()
+                pos += 4 // QTYPE + QCLASS
+            }
+
+            val results = mutableListOf<InetAddress>()
+            repeat(anCount) {
+                pos = skipDnsName(response, pos)
+                if (pos < 0 || pos + 10 > response.size) return results
+                val rType = readUInt16Static(response, pos)
+                val rClass = readUInt16Static(response, pos + 2)
+                val rdLen = readUInt16Static(response, pos + 8)
+                pos += 10
+                if (pos + rdLen > response.size) return results
+                if (rClass == 1 && rType == expectedQType) {
+                    if (rType == DNS_TYPE_A && rdLen == 4) {
+                        results.add(InetAddress.getByAddress(response.copyOfRange(pos, pos + 4)))
+                    } else if (rType == DNS_TYPE_AAAA && rdLen == 16) {
+                        results.add(InetAddress.getByAddress(response.copyOfRange(pos, pos + 16)))
+                    }
+                }
+                pos += rdLen
+            }
+            return results
+        }
+
+        private fun skipDnsName(data: ByteArray, startOffset: Int): Int {
+            var pos = startOffset
+            var steps = 0
+            while (pos < data.size && steps < 128) {
+                steps++
+                val len = data[pos].toInt() and 0xFF
+                if (len == 0) return pos + 1
+                if ((len and 0xC0) == 0xC0) {
+                    return if (pos + 2 <= data.size) pos + 2 else -1
+                }
+                if ((len and 0xC0) != 0) return -1
+                pos += 1 + len
+            }
+            return -1
+        }
 
         internal fun computeMskAuthMac(
             prfId: Int,
@@ -194,8 +334,35 @@ class IkeV2EpdgClient {
 
     private data class AttemptOutcome(
         val result: EpdgResult,
-        val rejectedAtAuth1: Boolean = false
+        val rejectedAtAuth1: Boolean = false,
+        val canTryNextAddress: Boolean = false,
+        val cancelled: Boolean = false,
+        val resolvedInitPort: Int = PORT_IKE
     )
+
+    internal data class IkeSaInitResponse(
+        val rawIkeMessage: ByteArray,
+        val usedPort: Int,
+        val usedNonEspMarker: Boolean,
+        val sentMessage1: ByteArray
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is IkeSaInitResponse) return false
+            return rawIkeMessage.contentEquals(other.rawIkeMessage) &&
+                usedPort == other.usedPort &&
+                usedNonEspMarker == other.usedNonEspMarker &&
+                sentMessage1.contentEquals(other.sentMessage1)
+        }
+
+        override fun hashCode(): Int {
+            var result = rawIkeMessage.contentHashCode()
+            result = 31 * result + usedPort
+            result = 31 * result + usedNonEspMarker.hashCode()
+            result = 31 * result + sentMessage1.contentHashCode()
+            return result
+        }
+    }
 
     fun connectAndAcquireImsConfig(
         usimClient: OmapiUsimClient,
@@ -207,7 +374,7 @@ class IkeV2EpdgClient {
         log: (String) -> Unit,
         onSocketCreated: ((DatagramSocket) -> Unit)? = null
     ): EpdgResult {
-        val epdgHost = epdgHostOverride.trim().ifEmpty { profile.defaultEpdgFqdn }
+        val epdgHost = normalizeEpdgHost(epdgHostOverride).ifEmpty { profile.defaultEpdgFqdn }
         val apnClean = apn.trim().ifEmpty { "ims" }
         val customNai = naiOverride.trim()
         val initialNai = customNai.ifEmpty { profile.defaultEapAkaNai }
@@ -216,18 +383,18 @@ class IkeV2EpdgClient {
         log("目标 APN (IDr)    : $apnClean")
         log("初始 NAI (IDi)    : ${maskNaiForLog(initialNai)}")
 
-        // 1. DNS 解析
-        val remoteAddr: InetAddress = try {
-            val all = InetAddress.getAllByName(epdgHost)
-            log("DNS 解析成功 (${all.size} 条): ${all.joinToString { it.hostAddress ?: "?" }}")
-            // 优先选 IPv4，若仅返回 IPv6 则用 IPv6
-            all.firstOrNull { it is Inet4Address } ?: all[0]
-        } catch (e: Throwable) {
-            val msg = "DNS 解析失败 ($epdgHost): ${e.javaClass.simpleName}: ${e.message}"
+        // 1. DNS 解析（支持多 IP 候选，默认最多尝试 3 个；系统 DNS 失败时自动回退公共 DNS 查询 A/AAAA）
+        val resolvedAll = resolveEpdgAddresses(epdgHost, log, onSocketCreated)
+        if (resolvedAll.isEmpty()) {
+            val msg = "DNS 解析失败 ($epdgHost): 系统 DNS 与公共 DNS 兜底均未返回可用 IP"
             log("❌ $msg")
             return EpdgResult(false, failureReason = msg)
         }
-        log("选用 ePDG 地址    : ${remoteAddr.hostAddress}")
+        val candidateAddrs = selectCandidateEpdgAddresses(resolvedAll, MAX_EPDG_ADDRESS_CANDIDATES)
+        log("DNS 解析成功 (${resolvedAll.size} 条): ${resolvedAll.joinToString { it.hostAddress ?: "?" }}")
+        if (resolvedAll.size > 1) {
+            log("候选 ePDG 地址 (${candidateAddrs.size}/${resolvedAll.size}，默认最多尝试 $MAX_EPDG_ADDRESS_CANDIDATES 个): ${candidateAddrs.joinToString { it.hostAddress ?: "?" }}")
+        }
 
         val wlanDomain = "wlan.mnc${profile.mnc3}.mcc${profile.mcc}.3gppnetwork.org"
         val apnOiGprs = "$apnClean.mnc${profile.mnc3}.mcc${profile.mcc}.gprs"
@@ -248,35 +415,151 @@ class IkeV2EpdgClient {
         }
 
         var lastResult = EpdgResult(false, failureReason = "IKEv2 建链失败")
-        for (idx in candidates.indices) {
-            val cfg = candidates[idx]
-            if (idx > 0) {
+        for (addrIdx in candidateAddrs.indices) {
+            val remoteAddr = candidateAddrs[addrIdx]
+            if (addrIdx > 0) {
+                log("\n========================================")
+                log("↻ [切换候选 ePDG IP #${addrIdx + 1}/${candidateAddrs.size}] ${remoteAddr.hostAddress}")
+                log("========================================")
+            } else {
+                log("选用 ePDG 地址    : ${remoteAddr.hostAddress}")
+            }
+
+            val firstCfg = candidates[0]
+            val firstOutcome = connectOnce(
+                usimClient = usimClient,
+                remoteAddr = remoteAddr,
+                initialIdentity = firstCfg.nai,
+                idrValue = firstCfg.idr,
+                eapOnlyNotify = firstCfg.eapOnlyNotify,
+                allowPrimePrefixUpgrade = customNai.isEmpty(),
+                keepAlive = keepAlive,
+                preferredInitPort = PORT_IKE,
+                log = log,
+                onSocketCreated = onSocketCreated
+            )
+            lastResult = firstOutcome.result
+            if (firstOutcome.result.success || firstOutcome.cancelled) {
+                return firstOutcome.result
+            }
+            if (firstOutcome.canTryNextAddress) {
+                if (addrIdx + 1 < candidateAddrs.size) {
+                    log("⚠️ 当前 ePDG 地址 ${remoteAddr.hostAddress} 不可达，尝试下一个候选 IP...")
+                    continue
+                }
+                if (candidateAddrs.size > 1) {
+                    log("\n❌ 已尝试全部 ${candidateAddrs.size} 个候选 ePDG IP，均未能建立连接")
+                }
+                return firstOutcome.result
+            }
+            if (!firstOutcome.rejectedAtAuth1) {
+                return firstOutcome.result
+            }
+
+            // 当前 ePDG 可达，但 IKE_AUTH #1 返回 AUTHENTICATION_FAILED (24)，复用已探测成功的初始端口继续回退 NAI / IDr
+            for (idx in 1 until candidates.size) {
+                val cfg = candidates[idx]
                 log("\n========================================")
                 log("↻ [自动回退 #${idx + 1}/${candidates.size}] 尝试方案: ${cfg.label}")
                 log("    IDi = ${maskNaiForLog(cfg.nai)}")
                 log("    IDr = ${cfg.idr}, EAP_ONLY=${cfg.eapOnlyNotify}")
                 log("========================================")
+                val outcome = connectOnce(
+                    usimClient = usimClient,
+                    remoteAddr = remoteAddr,
+                    initialIdentity = cfg.nai,
+                    idrValue = cfg.idr,
+                    eapOnlyNotify = cfg.eapOnlyNotify,
+                    allowPrimePrefixUpgrade = customNai.isEmpty(),
+                    keepAlive = keepAlive,
+                    preferredInitPort = firstOutcome.resolvedInitPort,
+                    log = log,
+                    onSocketCreated = onSocketCreated
+                )
+                lastResult = outcome.result
+                if (outcome.result.success || outcome.cancelled || !outcome.rejectedAtAuth1) {
+                    return outcome.result
+                }
             }
-            val outcome = connectOnce(
-                usimClient = usimClient,
-                remoteAddr = remoteAddr,
-                initialIdentity = cfg.nai,
-                idrValue = cfg.idr,
-                eapOnlyNotify = cfg.eapOnlyNotify,
-                allowPrimePrefixUpgrade = customNai.isEmpty(),
-                keepAlive = keepAlive,
-                log = log,
-                onSocketCreated = onSocketCreated
-            )
-            lastResult = outcome.result
-            if (outcome.result.success || !outcome.rejectedAtAuth1) {
-                return outcome.result
-            }
+
+            log("\n❌ 已尝试全部 ${candidates.size} 组 NAI / IDr / EAP_ONLY 组合，均在 IKE_AUTH #1 返回 AUTHENTICATION_FAILED (24)")
+            log("ℹ️ 这通常说明运营商后端 AAA/HSS 尚未激活该卡（如 pending activation）或未开通 VoWiFi 权限")
+            return lastResult
         }
 
-        log("\n❌ 已尝试全部 ${candidates.size} 组 NAI / IDr / EAP_ONLY 组合，均在 IKE_AUTH #1 返回 AUTHENTICATION_FAILED (24)")
-        log("ℹ️ 这通常说明运营商后端 AAA/HSS 尚未激活该卡（如 pending activation）或未开通 VoWiFi 权限")
         return lastResult
+    }
+
+    private fun resolveEpdgAddresses(
+        epdgHost: String,
+        log: (String) -> Unit,
+        onSocketCreated: ((DatagramSocket) -> Unit)?
+    ): List<InetAddress> {
+        val systemError = try {
+            val all = InetAddress.getAllByName(epdgHost).toList()
+            if (all.isNotEmpty()) return all
+            null
+        } catch (e: Throwable) {
+            e
+        }
+
+        if (isIpLiteral(epdgHost)) {
+            if (systemError != null) {
+                log("⚠️ IP 地址解析异常 ($epdgHost): ${systemError.javaClass.simpleName}: ${systemError.message}")
+            }
+            return emptyList()
+        }
+
+        log("⚠️ 系统 DNS 解析失败 ($epdgHost): ${systemError?.javaClass?.simpleName}: ${systemError?.message}，尝试公共 DNS (1.1.1.1 / 8.8.8.8) 兜底查询...")
+        for (dnsIp in FALLBACK_DNS_SERVERS) {
+            val dnsAddr = try {
+                InetAddress.getByName(dnsIp)
+            } catch (_: Throwable) {
+                continue
+            }
+            val found = mutableListOf<InetAddress>()
+            for (qType in listOf(DNS_TYPE_A, DNS_TYPE_AAAA)) {
+                val res = queryPublicDnsOnce(dnsAddr, epdgHost, qType, onSocketCreated)
+                if (res == null) {
+                    // 用户主动取消关闭了 socket
+                    return emptyList()
+                }
+                found.addAll(res)
+            }
+            if (found.isNotEmpty()) {
+                log("✅ 公共 DNS ($dnsIp) 兜底解析成功 (${found.size} 条)")
+                return found
+            }
+        }
+        return emptyList()
+    }
+
+    /**
+     * 向指定公共 DNS 发起单次 UDP 查询。返回 null 表示调用方已主动取消（socket 被关闭）。
+     */
+    private fun queryPublicDnsOnce(
+        dnsServer: InetAddress,
+        domain: String,
+        qType: Int,
+        onSocketCreated: ((DatagramSocket) -> Unit)?
+    ): List<InetAddress>? {
+        val socket = DatagramSocket()
+        return try {
+            onSocketCreated?.invoke(socket)
+            if (socket.isClosed) return null
+            socket.soTimeout = DNS_FALLBACK_TIMEOUT_MS
+            val txId = IkeCrypto.random.nextInt(0x10000)
+            val query = buildDnsQueryPacket(txId, domain, qType)
+            socket.send(DatagramPacket(query, query.size, dnsServer, 53))
+            val buf = ByteArray(1500)
+            val dp = DatagramPacket(buf, buf.size)
+            socket.receive(dp)
+            parseDnsResponseAddresses(buf.copyOfRange(0, dp.length), txId, qType)
+        } catch (_: Throwable) {
+            if (socket.isClosed) null else emptyList()
+        } finally {
+            try { socket.close() } catch (_: Throwable) {}
+        }
     }
 
     private fun connectOnce(
@@ -287,19 +570,30 @@ class IkeV2EpdgClient {
         eapOnlyNotify: Boolean,
         allowPrimePrefixUpgrade: Boolean,
         keepAlive: Boolean,
+        preferredInitPort: Int = PORT_IKE,
         log: (String) -> Unit,
         onSocketCreated: ((DatagramSocket) -> Unit)?
     ): AttemptOutcome {
         var identity = initialIdentity
         var keepSocketOpen = false
         val socket = DatagramSocket()
+        var initPhaseCompleted = false
         try {
             onSocketCreated?.invoke(socket)
-            socket.soTimeout = 7000
+            if (socket.isClosed) {
+                return AttemptOutcome(EpdgResult(false, failureReason = "连接已取消"), cancelled = true)
+            }
+            socket.soTimeout = IKE_SA_INIT_TIMEOUT_MS
             // 先 connect 以便系统选出出口本地 IP（随后发送/接收都显式指定端口）
-            val localAddr = resolveLocalAddressFor(remoteAddr)
+            val localAddr = try {
+                resolveLocalAddressFor(remoteAddr, preferredInitPort)
+            } catch (e: IOException) {
+                val msg = "无法路由到 ${remoteAddr.hostAddress}: ${e.message}"
+                log("⚠️ $msg")
+                return AttemptOutcome(EpdgResult(false, failureReason = msg), canTryNextAddress = true)
+            }
             val localPort = socket.localPort
-            log("本地出口地址      : ${localAddr.hostAddress}:$localPort")
+            log("本地出口地址      : ${formatHostPort(localAddr, localPort)}")
 
             val spiI = ByteArray(8).also { IkeCrypto.random.nextBytes(it) }
             var spiR: ByteArray
@@ -308,68 +602,98 @@ class IkeV2EpdgClient {
             var cookie: ByteArray? = null
 
             // =================================================================
-            // 2. IKE_SA_INIT (支持 COOKIE 重试与 INVALID_KE_PAYLOAD 自动切换 DH)
+            // 2. IKE_SA_INIT (支持 UDP 500 -> NAT-T 4500 自动回退、COOKIE 重试与 INVALID_KE_PAYLOAD 切换 DH)
             // =================================================================
-            var dhPair: IkeCrypto.DhKeyPair
+            var dhPair: IkeCrypto.DhKeyPair? = null
+            var dhPairGroup = -1
             var realMessage1: ByteArray
             val realMessage2: ByteArray
             var initRespPayloads: List<Payload>
+            var initPort = preferredInitPort
+            var triedPort4500Fallback = (preferredInitPort == PORT_NAT_T)
             val usePort4500: Boolean
 
             var initAttempt = 0
             while (true) {
                 initAttempt++
-                if (initAttempt > 4) {
+                if (initAttempt > 6) {
                     return AttemptOutcome(EpdgResult(false, failureReason = "IKE_SA_INIT 重试次数超限"))
                 }
 
-                dhPair = IkeCrypto.generateDhKeyPair(currentDhGroup)
-                val initPayloads = mutableListOf<Payload>()
-                if (cookie != null) {
-                    initPayloads.add(Payload(PL_NOTIFY, buildNotifyBody(N_COOKIE, cookie)))
+                if (dhPair == null || dhPairGroup != currentDhGroup) {
+                    dhPair = IkeCrypto.generateDhKeyPair(currentDhGroup)
+                    dhPairGroup = currentDhGroup
                 }
-                initPayloads.add(Payload(PL_SA, buildIkeSaProposals()))
-                initPayloads.add(Payload(PL_KE, buildKeBody(currentDhGroup, dhPair.publicKeyBytes)))
-                initPayloads.add(Payload(PL_NONCE, ni))
-                initPayloads.add(
-                    Payload(
-                        PL_NOTIFY,
-                        buildNotifyBody(
-                            N_NAT_DETECTION_SOURCE_IP,
-                            computeNatHash(spiI, ByteArray(8), localAddr, localPort)
+                val activeDhPair = dhPair
+                val activeCookie = cookie
+
+                fun buildInitMessageForPort(destPort: Int): ByteArray {
+                    val initPayloads = mutableListOf<Payload>()
+                    if (activeCookie != null) {
+                        initPayloads.add(Payload(PL_NOTIFY, buildNotifyBody(N_COOKIE, activeCookie)))
+                    }
+                    initPayloads.add(Payload(PL_SA, buildIkeSaProposals()))
+                    initPayloads.add(Payload(PL_KE, buildKeBody(currentDhGroup, activeDhPair.publicKeyBytes)))
+                    initPayloads.add(Payload(PL_NONCE, ni))
+                    initPayloads.add(
+                        Payload(
+                            PL_NOTIFY,
+                            buildNotifyBody(
+                                N_NAT_DETECTION_SOURCE_IP,
+                                computeNatHash(spiI, ByteArray(8), localAddr, localPort)
+                            )
                         )
                     )
-                )
-                initPayloads.add(
-                    Payload(
-                        PL_NOTIFY,
-                        buildNotifyBody(
-                            N_NAT_DETECTION_DESTINATION_IP,
-                            computeNatHash(spiI, ByteArray(8), remoteAddr, 500)
+                    initPayloads.add(
+                        Payload(
+                            PL_NOTIFY,
+                            buildNotifyBody(
+                                N_NAT_DETECTION_DESTINATION_IP,
+                                computeNatHash(spiI, ByteArray(8), remoteAddr, destPort)
+                            )
                         )
                     )
-                )
-                initPayloads.add(
-                    Payload(PL_NOTIFY, buildNotifyBody(N_IKEV2_FRAGMENTATION_SUPPORTED))
-                )
-                initPayloads.add(
-                    Payload(
-                        PL_NOTIFY,
-                        buildNotifyBody(
-                            N_SIGNATURE_HASH_ALGORITHMS,
-                            byteArrayOf(0x00, 0x02, 0x00, 0x03, 0x00, 0x04) // SHA-256, SHA-384, SHA-512
+                    initPayloads.add(
+                        Payload(PL_NOTIFY, buildNotifyBody(N_IKEV2_FRAGMENTATION_SUPPORTED))
+                    )
+                    initPayloads.add(
+                        Payload(
+                            PL_NOTIFY,
+                            buildNotifyBody(
+                                N_SIGNATURE_HASH_ALGORITHMS,
+                                byteArrayOf(0x00, 0x02, 0x00, 0x03, 0x00, 0x04) // SHA-256, SHA-384, SHA-512
+                            )
                         )
                     )
+                    return encodeIkeSaInitMessage(spiI = spiI, payloads = initPayloads)
+                }
+
+                val initRes = sendIkeSaInitWithFallback(
+                    socket = socket,
+                    remoteAddr = remoteAddr,
+                    primaryPort = initPort,
+                    primaryUseNonEspMarker = (initPort == PORT_NAT_T),
+                    fallbackPort = if (!triedPort4500Fallback) PORT_NAT_T else null,
+                    fallbackUseNonEspMarker = true,
+                    expectedSpiI = spiI,
+                    dhGroup = currentDhGroup,
+                    buildMessageForPort = ::buildInitMessageForPort,
+                    timeoutMs = IKE_SA_INIT_TIMEOUT_MS,
+                    log = log
+                ) ?: return AttemptOutcome(
+                    EpdgResult(
+                        false,
+                        failureReason = "IKE_SA_INIT 在 UDP 500 与 NAT-T 4500 均超时无响应（请检查运营商是否屏蔽当前IP/代理是否转发UDP）"
+                    ),
+                    canTryNextAddress = true
                 )
 
-                realMessage1 = encodeIkeSaInitMessage(
-                    spiI = spiI,
-                    payloads = initPayloads
-                )
-
-                log("\n>>> [Step 1] 发送 IKE_SA_INIT -> ${remoteAddr.hostAddress}:500 (DH=$currentDhGroup, ${realMessage1.size}B)")
-                val respRaw = sendIkeSaInitAndReceive(socket, remoteAddr, realMessage1, log)
-                    ?: return AttemptOutcome(EpdgResult(false, failureReason = "IKE_SA_INIT 超时无响应（请检查运营商是否屏蔽当前IP/网络是否放行UDP 500）"))
+                initPort = initRes.usedPort
+                if (initRes.usedNonEspMarker) {
+                    triedPort4500Fallback = true
+                }
+                realMessage1 = initRes.sentMessage1
+                val respRaw = initRes.rawIkeMessage
 
                 if (respRaw.size < 28) {
                     return AttemptOutcome(EpdgResult(false, failureReason = "IKE_SA_INIT 响应长度异常: ${respRaw.size}"))
@@ -383,7 +707,7 @@ class IkeV2EpdgClient {
                 val firstPl = respRaw[16].toInt() and 0xFF
                 initRespPayloads = parsePayloadsStatic(firstPl, respRaw, 28, ikeLen)
                     ?: return AttemptOutcome(EpdgResult(false, failureReason = "IKE_SA_INIT 载荷格式异常"))
-                log("<<< 收到 IKE_SA_INIT 响应 (${respRaw.size}B), SPIr=${HexUtils.bytesToHex(spiR)}, 载荷=${initRespPayloads.map { payloadName(it.type) }}")
+                log("<<< 收到 IKE_SA_INIT 响应 (${respRaw.size}B, via :$initPort), SPIr=${HexUtils.bytesToHex(spiR)}, 载荷=${initRespPayloads.map { payloadName(it.type) }}")
 
                 val notifies = initRespPayloads.filter { it.type == PL_NOTIFY }.map { parseNotify(it.body) }
                 for (n in notifies) {
@@ -392,7 +716,7 @@ class IkeV2EpdgClient {
 
                 val cookieNotify = notifies.firstOrNull { it.type == N_COOKIE }
                 if (cookieNotify != null) {
-                    log("↻ 服务端要求 COOKIE，自动携带 COOKIE 重发 IKE_SA_INIT...")
+                    log("↻ 服务端要求 COOKIE，自动携带 COOKIE 重发 IKE_SA_INIT (:$initPort)...")
                     cookie = cookieNotify.data
                     continue
                 }
@@ -400,7 +724,7 @@ class IkeV2EpdgClient {
                 val invalidKe = notifies.firstOrNull { it.type == N_INVALID_KE_PAYLOAD && it.data.size >= 2 }
                 if (invalidKe != null) {
                     val reqGroup = ((invalidKe.data[0].toInt() and 0xFF) shl 8) or (invalidKe.data[1].toInt() and 0xFF)
-                    log("↻ 服务端要求切换 DH Group -> $reqGroup，自动重试 IKE_SA_INIT...")
+                    log("↻ 服务端要求切换 DH Group -> $reqGroup，自动重试 IKE_SA_INIT (:$initPort)...")
                     currentDhGroup = reqGroup
                     continue
                 }
@@ -409,20 +733,28 @@ class IkeV2EpdgClient {
                 if (fatalNotify != null && initRespPayloads.none { it.type == PL_SA }) {
                     val reason = "IKE_SA_INIT 被拒绝: ${notifyName(fatalNotify.type)} (${fatalNotify.type})"
                     log("❌ $reason")
-                    return AttemptOutcome(EpdgResult(false, failureReason = reason))
+                    return AttemptOutcome(EpdgResult(false, failureReason = reason), resolvedInitPort = initPort)
                 }
 
-                // 判断是否检测到 NAT（如果本地是公网且两个 NAT hash 均匹配，可留 500；否则统一浮动到 4500）
+                // 若初始握手已走 NAT-T 4500，后续强制保持 4500；否则按 NAT 检测结果决定是否浮动到 4500
                 val expectedSrcHash = computeNatHash(spiI, spiR, localAddr, localPort)
-                val expectedDstHash = computeNatHash(spiI, spiR, remoteAddr, 500)
+                val expectedDstHash = computeNatHash(spiI, spiR, remoteAddr, initPort)
                 val srcMatches = notifies.any { it.type == N_NAT_DETECTION_SOURCE_IP && it.data.contentEquals(expectedSrcHash) }
                 val dstMatches = notifies.any { it.type == N_NAT_DETECTION_DESTINATION_IP && it.data.contentEquals(expectedDstHash) }
                 val hasNatNotify = notifies.any { it.type == N_NAT_DETECTION_SOURCE_IP || it.type == N_NAT_DETECTION_DESTINATION_IP }
-                usePort4500 = hasNatNotify && !(srcMatches && dstMatches)
+                usePort4500 = initRes.usedNonEspMarker || (hasNatNotify && !(srcMatches && dstMatches))
                 realMessage2 = respRaw.copyOf(ikeLen)
-                log("    NAT 检测结果: srcMatch=$srcMatches, dstMatch=$dstMatches -> 后续使用 UDP ${if (usePort4500) 4500 else 500}")
+                if (initRes.usedNonEspMarker) {
+                    log("    ✅ 已通过 NAT-T UDP $initPort 完成 IKE_SA_INIT，后续保持使用 UDP $PORT_NAT_T")
+                } else {
+                    log("    NAT 检测结果: srcMatch=$srcMatches, dstMatch=$dstMatches -> 后续使用 UDP ${if (usePort4500) PORT_NAT_T else PORT_IKE}")
+                }
+                initPhaseCompleted = true
                 break
             }
+
+            socket.soTimeout = IKE_AUTH_TIMEOUT_MS
+            val finalDhPair = dhPair
 
             // 解析 SAr1, KEr, Nr 并派生密钥
             val sar1 = initRespPayloads.firstOrNull { it.type == PL_SA }
@@ -436,14 +768,14 @@ class IkeV2EpdgClient {
             log("✅ 协商 IKE 算法套件: $suite")
 
             val peerKePub = ker.body.copyOfRange(4, ker.body.size)
-            val sharedSecret = dhPair.computeSharedSecret(peerKePub)
+            val sharedSecret = finalDhPair.computeSharedSecret(peerKePub)
             val ikeKeys = IkeCrypto.deriveIkeSaKeys(suite, ni, nr, sharedSecret, spiI, spiR)
             log("✅ IKE SA 密钥派生完成 (SK_ei=${ikeKeys.skEi.size}B, SK_ai=${ikeKeys.skAi.size}B)")
 
             // =================================================================
             // 3. IKE_AUTH #1 (发起 EAP-AKA，附带 IDi/IDr/CP/SAi2/TSi/TSr)
             // =================================================================
-            val targetPort = if (usePort4500) 4500 else 500
+            val targetPort = if (usePort4500) PORT_NAT_T else PORT_IKE
             val childSpiI = ByteArray(4).also { IkeCrypto.random.nextBytes(it) }
             val idiBody = buildIdBody(3, identity.toByteArray(Charsets.US_ASCII)) // ID_RFC822_ADDR
             val idrBody = buildIdBody(2, idrValue.toByteArray(Charsets.US_ASCII)) // ID_FQDN
@@ -467,7 +799,15 @@ class IkeV2EpdgClient {
             var respPayloads = sendEncryptedAndReceive(
                 socket, remoteAddr, targetPort, usePort4500,
                 ikeKeys, spiI, spiR, EXCH_IKE_AUTH, msgId, auth1Inner, log
-            ) ?: return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "IKE_AUTH #1 超时无响应"))
+            ) ?: return AttemptOutcome(
+                EpdgResult(
+                    false,
+                    negotiatedIkeSuite = suite.toString(),
+                    failureReason = "IKE_AUTH #1 超时无响应（目标 ${formatHostPort(remoteAddr, targetPort)}，请检查 UDP $targetPort 是否放行或 MTU 分片）"
+                ),
+                canTryNextAddress = true,
+                resolvedInitPort = initPort
+            )
 
             // =================================================================
             // 4. EAP-AKA / EAP-AKA' 交互循环 -> 最终 AUTH -> 解析 CP(CFG_REPLY)
@@ -573,7 +913,8 @@ class IkeV2EpdgClient {
                     log("❌ $reason")
                     return AttemptOutcome(
                         result = EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = reason),
-                        rejectedAtAuth1 = (msgId == 1 && errNotify.type == N_AUTHENTICATION_FAILED)
+                        rejectedAtAuth1 = (msgId == 1 && errNotify.type == N_AUTHENTICATION_FAILED),
+                        resolvedInitPort = initPort
                     )
                 }
 
@@ -723,9 +1064,16 @@ class IkeV2EpdgClient {
 
             return AttemptOutcome(EpdgResult(false, negotiatedIkeSuite = suite.toString(), failureReason = "EAP 交互轮次超限"))
         } catch (e: Throwable) {
-            val msg = "IKEv2 过程异常: ${e.javaClass.simpleName}: ${e.message}"
-            log("❌ $msg")
-            return AttemptOutcome(EpdgResult(false, failureReason = msg))
+            val isCancelled = socket.isClosed
+            val msg = if (isCancelled) "IKEv2 连接已取消" else "IKEv2 过程异常: ${e.javaClass.simpleName}: ${e.message}"
+            if (!isCancelled) {
+                log("❌ $msg")
+            }
+            return AttemptOutcome(
+                EpdgResult(false, failureReason = msg),
+                canTryNextAddress = !isCancelled && !initPhaseCompleted && e is IOException,
+                cancelled = isCancelled
+            )
         } finally {
             if (!keepSocketOpen) {
                 try { socket.close() } catch (_: Throwable) {}
@@ -898,22 +1246,106 @@ class IkeV2EpdgClient {
         return null
     }
 
+    internal fun sendIkeSaInitWithFallback(
+        socket: DatagramSocket,
+        remoteAddr: InetAddress,
+        primaryPort: Int,
+        primaryUseNonEspMarker: Boolean,
+        fallbackPort: Int?,
+        fallbackUseNonEspMarker: Boolean,
+        expectedSpiI: ByteArray,
+        dhGroup: Int,
+        buildMessageForPort: (port: Int) -> ByteArray,
+        timeoutMs: Int,
+        log: (String) -> Unit
+    ): IkeSaInitResponse? {
+        val primaryMsg = buildMessageForPort(primaryPort)
+        val primaryMode = if (primaryUseNonEspMarker) "NAT-T" else "IKE"
+        log("\n>>> [Step 1] 发送 IKE_SA_INIT ($primaryMode) -> ${formatHostPort(remoteAddr, primaryPort)} (DH=$dhGroup, ${primaryMsg.size}B)")
+        val primaryResp = sendIkeSaInitAndReceive(
+            socket = socket,
+            remoteAddr = remoteAddr,
+            port = primaryPort,
+            addNonEspMarker = primaryUseNonEspMarker,
+            expectedSpiI = expectedSpiI,
+            ikePacket = primaryMsg,
+            timeoutMs = timeoutMs,
+            log = log
+        )
+        if (primaryResp != null) {
+            return IkeSaInitResponse(
+                rawIkeMessage = primaryResp,
+                usedPort = primaryPort,
+                usedNonEspMarker = primaryUseNonEspMarker,
+                sentMessage1 = primaryMsg
+            )
+        }
+
+        if (fallbackPort == null || socket.isClosed) return null
+
+        val fallbackMode = if (fallbackUseNonEspMarker) "NAT-T" else "IKE"
+        log("↻ UDP :$primaryPort 超时无响应，自动回退至 $fallbackMode UDP :$fallbackPort 重试 IKE_SA_INIT...")
+        val fallbackMsg = buildMessageForPort(fallbackPort)
+        log(">>> [Step 1] 发送 IKE_SA_INIT ($fallbackMode) -> ${formatHostPort(remoteAddr, fallbackPort)} (DH=$dhGroup, ${fallbackMsg.size}B)")
+        val fallbackResp = sendIkeSaInitAndReceive(
+            socket = socket,
+            remoteAddr = remoteAddr,
+            port = fallbackPort,
+            addNonEspMarker = fallbackUseNonEspMarker,
+            expectedSpiI = expectedSpiI,
+            ikePacket = fallbackMsg,
+            timeoutMs = timeoutMs,
+            log = log
+        ) ?: return null
+
+        return IkeSaInitResponse(
+            rawIkeMessage = fallbackResp,
+            usedPort = fallbackPort,
+            usedNonEspMarker = fallbackUseNonEspMarker,
+            sentMessage1 = fallbackMsg
+        )
+    }
+
     private fun sendIkeSaInitAndReceive(
         socket: DatagramSocket,
         remoteAddr: InetAddress,
+        port: Int,
+        addNonEspMarker: Boolean,
+        expectedSpiI: ByteArray,
         ikePacket: ByteArray,
+        timeoutMs: Int,
         log: (String) -> Unit
     ): ByteArray? {
+        val wireBytes = wrapUdpWire(ikePacket, addNonEspMarker)
         for (retry in 1..2) {
-            socket.send(DatagramPacket(ikePacket, ikePacket.size, remoteAddr, 500))
-            val buf = ByteArray(8192)
-            val dp = DatagramPacket(buf, buf.size)
-            try {
-                socket.receive(dp)
-                return buf.copyOfRange(0, dp.length)
-            } catch (_: SocketTimeoutException) {
-                if (retry == 1) log("    ↻ UDP :500 超时，重试一次...")
+            socket.send(DatagramPacket(wireBytes, wireBytes.size, remoteAddr, port))
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (true) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) break
+                socket.soTimeout = remaining.coerceAtLeast(1L).toInt()
+                val buf = ByteArray(8192)
+                val dp = DatagramPacket(buf, buf.size)
+                try {
+                    socket.receive(dp)
+                } catch (_: SocketTimeoutException) {
+                    break
+                }
+                if (dp.length <= 1) continue
+                if (dp.port != port) {
+                    log("    ⚠️ 忽略非目标端口 :${dp.port} (期望 :$port) 的 UDP 回包 (${dp.length}B)")
+                    continue
+                }
+                val raw = buf.copyOfRange(0, dp.length)
+                val unwrapped = unwrapUdpWire(raw, addNonEspMarker)
+                if (unwrapped.size < 28) continue
+                if (!unwrapped.copyOfRange(0, 8).contentEquals(expectedSpiI)) continue
+                val respExchange = unwrapped[18].toInt() and 0xFF
+                val respFlags = unwrapped[19].toInt() and 0xFF
+                if (respExchange != EXCH_IKE_SA_INIT || (respFlags and FLAG_RESPONSE) == 0) continue
+                return unwrapped
             }
+            if (retry == 1) log("    ↻ UDP :$port 超时，重试一次...")
         }
         return null
     }
@@ -933,11 +1365,16 @@ class IkeV2EpdgClient {
         return raw
     }
 
-    private fun resolveLocalAddressFor(remote: InetAddress): InetAddress =
+    private fun resolveLocalAddressFor(remote: InetAddress, remotePort: Int): InetAddress =
         DatagramSocket().use { probe ->
-            probe.connect(remote, 500)
-            probe.localAddress ?: InetAddress.getByName("0.0.0.0")
+            probe.connect(remote, remotePort)
+            probe.localAddress ?: InetAddress.getByName(if (remote is Inet6Address) "::" else "0.0.0.0")
         }
+
+    private fun formatHostPort(addr: InetAddress, port: Int): String {
+        val host = addr.hostAddress ?: "?"
+        return if (host.contains(':')) "[$host]:$port" else "$host:$port"
+    }
 
     private fun computeNatHash(spiI: ByteArray, spiR: ByteArray, addr: InetAddress, port: Int): ByteArray {
         val portBytes = byteArrayOf(((port ushr 8) and 0xFF).toByte(), (port and 0xFF).toByte())
