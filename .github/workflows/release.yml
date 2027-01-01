@@ -159,10 +159,10 @@ jobs:
           VERIFY_OUTPUT="$("${APKSIGNER}" verify --print-certs "${SIGNED_APK}")"
           echo "${VERIFY_OUTPUT}"
 
-          CERT_SHA1="$(printf '%s\n' "${VERIFY_OUTPUT}" | awk -F': ' '/Signer #1 certificate SHA-1 digest:/ && !found {gsub(/[[:space:]]/, "", $2); print toupper($2); found=1}')"
-          CERT_SHA256="$(printf '%s\n' "${VERIFY_OUTPUT}" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ && !found {gsub(/[[:space:]]/, "", $2); print toupper($2); found=1}')"
-          if [ -z "${CERT_SHA1}" ]; then
-            echo "::error::Failed to extract signing certificate SHA-1 digest"
+          CERT_SHA1="$(printf '%s\n' "${VERIFY_OUTPUT}" | awk -F': ' '/certificate SHA-1 digest:/ && !found {gsub(/[[:space:]]/, "", $NF); print toupper($NF); found=1}')"
+          CERT_SHA256="$(printf '%s\n' "${VERIFY_OUTPUT}" | awk -F': ' '/certificate SHA-256 digest:/ && !found {gsub(/[[:space:]]/, "", $NF); print toupper($NF); found=1}')"
+          if [ -z "${CERT_SHA1}" ] || [ -z "${CERT_SHA256}" ]; then
+            echo "::error::Failed to extract signing certificate SHA-1/SHA-256 digest"
             exit 1
           fi
 
