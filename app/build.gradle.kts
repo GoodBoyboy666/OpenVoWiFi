@@ -13,8 +13,8 @@ android {
         applicationId = "com.furwolf.openvowifi"
         minSdk = 28
         targetSdk = 37
-        versionCode = 8
-        versionName = (project.findProperty("appVersionName") as? String) ?: "2.3.2"
+        versionCode = 9
+        versionName = (project.findProperty("appVersionName") as? String) ?: "2.4.0"
     }
 
     buildTypes {
