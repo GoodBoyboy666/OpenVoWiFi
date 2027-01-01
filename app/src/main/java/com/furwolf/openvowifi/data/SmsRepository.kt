@@ -5,6 +5,10 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import androidx.core.content.edit
+import androidx.core.database.sqlite.transaction
+import com.furwolf.openvowifi.data.backup.BackupImportMode
+import com.furwolf.openvowifi.data.backup.BackupSmsRecord
+import com.furwolf.openvowifi.data.backup.ImportTableStats
 
 data class SmsMessageEntity(
     val id: Long,
@@ -172,11 +176,13 @@ class SmsRepository(context: Context) : SQLiteOpenHelper(
                 (SELECT COUNT(*) FROM $TABLE_SMS u WHERE u.peer = m.peer AND u.is_read = 0) AS unread_cnt,
                 (SELECT COUNT(*) FROM $TABLE_SMS t WHERE t.peer = m.peer) AS total_cnt
             FROM $TABLE_SMS m
-            INNER JOIN (
-                SELECT peer, MAX(id) AS max_id
-                FROM $TABLE_SMS
-                GROUP BY peer
-            ) latest ON m.id = latest.max_id
+            WHERE m.id = (
+                SELECT s.id
+                FROM $TABLE_SMS s
+                WHERE s.peer = m.peer
+                ORDER BY s.timestamp_ms DESC, s.id DESC
+                LIMIT 1
+            )
             ORDER BY m.timestamp_ms DESC, m.id DESC
         """.trimIndent()
         db.rawQuery(sql, null).use { c ->
@@ -240,6 +246,109 @@ class SmsRepository(context: Context) : SQLiteOpenHelper(
     fun deleteConversation(rawPeer: String) {
         val peer = normalizePeer(rawPeer)
         writableDatabase.delete(TABLE_SMS, "peer = ?", arrayOf(peer))
+    }
+
+    @Synchronized
+    fun getAllMessages(): List<SmsMessageEntity> {
+        val list = mutableListOf<SmsMessageEntity>()
+        readableDatabase.rawQuery(
+            "SELECT id, peer, is_outgoing, body, timestamp_ms, status, rp_mr, is_read FROM $TABLE_SMS ORDER BY timestamp_ms ASC, id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    SmsMessageEntity(
+                        id = c.getLong(0),
+                        peer = c.getString(1),
+                        isOutgoing = c.getInt(2) == 1,
+                        body = c.getString(3),
+                        timestampMs = c.getLong(4),
+                        status = c.getString(5),
+                        rpMr = c.getInt(6),
+                        isRead = c.getInt(7) == 1
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun importMessages(messages: List<BackupSmsRecord>, mode: BackupImportMode): ImportTableStats {
+        data class SmsDedupKey(
+            val peer: String,
+            val isOutgoing: Boolean,
+            val timestampMs: Long,
+            val body: String
+        )
+
+        val validStatuses = setOf(
+            STATUS_RECEIVED,
+            STATUS_SENDING,
+            STATUS_ACCEPTED,
+            STATUS_DELIVERED,
+            STATUS_FAILED
+        )
+        val sorted = messages.sortedBy { it.timestampMs }
+        val db = writableDatabase
+        var inserted = 0
+        var skipped = 0
+
+        db.transaction {
+            val existingKeys = HashSet<SmsDedupKey>()
+            if (mode == BackupImportMode.OVERWRITE) {
+                delete(TABLE_SMS, null, null)
+            } else {
+                rawQuery(
+                    "SELECT peer, is_outgoing, timestamp_ms, body FROM $TABLE_SMS",
+                    null
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        existingKeys.add(
+                            SmsDedupKey(
+                                peer = c.getString(0),
+                                isOutgoing = c.getInt(1) == 1,
+                                timestampMs = c.getLong(2),
+                                body = c.getString(3)
+                            )
+                        )
+                    }
+                }
+            }
+
+            for (msg in sorted) {
+                val peer = normalizePeer(msg.peer)
+                val key = SmsDedupKey(
+                    peer = peer,
+                    isOutgoing = msg.isOutgoing,
+                    timestampMs = msg.timestampMs,
+                    body = msg.body
+                )
+                if (mode == BackupImportMode.MERGE && !existingKeys.add(key)) {
+                    skipped++
+                    continue
+                }
+                val safeStatus = if (msg.status in validStatuses) {
+                    msg.status
+                } else if (msg.isOutgoing) {
+                    STATUS_ACCEPTED
+                } else {
+                    STATUS_RECEIVED
+                }
+                val cv = ContentValues().apply {
+                    put("peer", peer)
+                    put("is_outgoing", if (msg.isOutgoing) 1 else 0)
+                    put("body", msg.body)
+                    put("timestamp_ms", msg.timestampMs)
+                    put("status", safeStatus)
+                    put("rp_mr", msg.rpMr)
+                    put("is_read", if (msg.isRead) 1 else 0)
+                }
+                insert(TABLE_SMS, null, cv)
+                inserted++
+            }
+        }
+        return ImportTableStats(inserted = inserted, skipped = skipped)
     }
 
     fun loadConfig(): VoWiFiConfig = VoWiFiConfig(

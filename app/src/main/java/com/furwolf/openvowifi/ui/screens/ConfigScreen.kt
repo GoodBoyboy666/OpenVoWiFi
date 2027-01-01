@@ -14,7 +14,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Save
@@ -34,6 +37,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.furwolf.openvowifi.data.VoWiFiConfig
+import com.furwolf.openvowifi.data.backup.BackupImportMode
 import com.furwolf.openvowifi.service.VoWiFiForegroundService
 
 @Composable
@@ -57,13 +62,27 @@ fun ConfigScreen(
     onTestEpdg: () -> Unit,
     onRunSimProbe: () -> Unit,
     onTestEnvelope: (String) -> Unit,
-    onRequestNotifPermission: () -> Unit
+    onRequestNotifPermission: () -> Unit,
+    onOpenExportBackup: () -> Unit,
+    onDismissExportBackup: () -> Unit,
+    onConfirmExportBackup: (CharArray, Boolean, Boolean, Boolean) -> Unit,
+    onStartImportBackup: () -> Unit,
+    onDismissImportBackup: () -> Unit,
+    onDecryptImportBackup: (CharArray) -> Unit,
+    onConfirmImportBackup: (Boolean, Boolean, Boolean, BackupImportMode) -> Unit
 ) {
     var epdg by remember { mutableStateOf(state.config.epdgOverride) }
     var apn by remember { mutableStateOf(state.config.apn) }
     var nai by remember { mutableStateOf(state.config.naiOverride) }
     var smsc by remember { mutableStateOf(state.config.smscOverride) }
     var envelopePlmn by remember { mutableStateOf("23487") }
+
+    LaunchedEffect(state.config) {
+        if (epdg != state.config.epdgOverride) epdg = state.config.epdgOverride
+        if (apn != state.config.apn) apn = state.config.apn
+        if (nai != state.config.naiOverride) nai = state.config.naiOverride
+        if (smsc != state.config.smscOverride) smsc = state.config.smscOverride
+    }
     val selectedSimSlot = state.config.normalizedSimSlot
     val canSwitchSim = state.connState == VoWiFiForegroundService.ConnState.OFFLINE
 
@@ -225,7 +244,41 @@ fun ConfigScreen(
             }
         }
 
-        // 卡片 3：网络与 SIM 诊断
+        // 卡片 3：加密备份与恢复
+        SettingsSectionCard(icon = Icons.Rounded.Backup, title = "加密备份与恢复") {
+            Text(
+                text = "支持按需备份短信、通话记录与 VoWiFi 配置。使用您设置的密码加密导出。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                lineHeight = 18.sp
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onOpenExportBackup,
+                    enabled = state.backup.busyMessage == null,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("加密导出", fontSize = 13.sp)
+                }
+                OutlinedButton(
+                    onClick = onStartImportBackup,
+                    enabled = state.backup.busyMessage == null,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("解密导入", fontSize = 13.sp)
+                }
+            }
+        }
+
+        // 卡片 4：网络与 SIM 诊断
         SettingsSectionCard(icon = Icons.Rounded.BugReport, title = "诊断工具与后台保活说明") {
             Text(
                 text = "• 采用纯用户态 ESP 隧道，不占用手机 VPN，不接管系统电话。\n• 长时间锁屏待机建议在系统耗电管理中允许本应用后台运行。",
@@ -285,6 +338,34 @@ fun ConfigScreen(
         }
 
         Spacer(Modifier.height(8.dp))
+    }
+
+    if (state.backup.showExportDialog) {
+        ExportBackupDialog(
+            onDismiss = onDismissExportBackup,
+            onConfirm = onConfirmExportBackup
+        )
+    }
+
+    state.backup.importPasswordPrompt?.let { prompt ->
+        ImportPasswordDialog(
+            prompt = prompt,
+            onDismiss = onDismissImportBackup,
+            onDecrypt = onDecryptImportBackup
+        )
+    }
+
+    state.backup.importPreviewPrompt?.let { preview ->
+        ImportPreviewDialog(
+            preview = preview,
+            isServiceOnline = state.connState != VoWiFiForegroundService.ConnState.OFFLINE,
+            onDismiss = onDismissImportBackup,
+            onConfirmImport = onConfirmImportBackup
+        )
+    }
+
+    state.backup.busyMessage?.let { message ->
+        BackupBusyDialog(message = message)
     }
 }
 

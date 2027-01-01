@@ -7,3 +7,9 @@
 # 保护 Android OMAPI 与安全元件相关框架接口
 -dontwarn android.se.omapi.**
 -keep class android.se.omapi.** { *; }
+
+# 保护 argon2kt JNI 原生接口与枚举参数
+-keep class com.lambdapioneer.argon2kt.** { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}

@@ -4,6 +4,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import androidx.core.database.sqlite.transaction
+import com.furwolf.openvowifi.data.backup.BackupCallLogRecord
+import com.furwolf.openvowifi.data.backup.BackupImportMode
+import com.furwolf.openvowifi.data.backup.ImportTableStats
 
 data class CallLogEntity(
     val id: Long,
@@ -110,5 +114,110 @@ class CallLogRepository(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun clearCallLogs() {
         writableDatabase.delete(TABLE_CALL_LOGS, null, null)
+    }
+
+    @Synchronized
+    fun getAllCallLogs(): List<CallLogEntity> {
+        val list = mutableListOf<CallLogEntity>()
+        readableDatabase.rawQuery(
+            "SELECT id, peer, is_outgoing, status, duration_sec, reason, timestamp_ms FROM $TABLE_CALL_LOGS ORDER BY timestamp_ms ASC, id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    CallLogEntity(
+                        id = c.getLong(0),
+                        peer = c.getString(1),
+                        isOutgoing = c.getInt(2) == 1,
+                        status = c.getString(3),
+                        durationSec = c.getInt(4),
+                        reason = c.getString(5),
+                        timestampMs = c.getLong(6)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun importCallLogs(logs: List<BackupCallLogRecord>, mode: BackupImportMode): ImportTableStats {
+        data class CallDedupKey(
+            val peer: String,
+            val isOutgoing: Boolean,
+            val status: String,
+            val durationSec: Int,
+            val timestampMs: Long
+        )
+
+        val validStatuses = setOf(
+            STATUS_CONNECTED,
+            STATUS_MISSED,
+            STATUS_REJECTED,
+            STATUS_CANCELLED,
+            STATUS_FAILED
+        )
+        val sorted = logs.sortedBy { it.timestampMs }
+        val db = writableDatabase
+        var inserted = 0
+        var skipped = 0
+
+        db.transaction {
+            val existingKeys = HashSet<CallDedupKey>()
+            if (mode == BackupImportMode.OVERWRITE) {
+                delete(TABLE_CALL_LOGS, null, null)
+            } else {
+                rawQuery(
+                    "SELECT peer, is_outgoing, status, duration_sec, timestamp_ms FROM $TABLE_CALL_LOGS",
+                    null
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        existingKeys.add(
+                            CallDedupKey(
+                                peer = c.getString(0),
+                                isOutgoing = c.getInt(1) == 1,
+                                status = c.getString(2),
+                                durationSec = c.getInt(3),
+                                timestampMs = c.getLong(4)
+                            )
+                        )
+                    }
+                }
+            }
+
+            for (log in sorted) {
+                val peer = SmsRepository.normalizePeer(log.peer)
+                val safeStatus = if (log.status in validStatuses) {
+                    log.status
+                } else if (log.isOutgoing) {
+                    STATUS_FAILED
+                } else {
+                    STATUS_MISSED
+                }
+                val safeDuration = log.durationSec.coerceAtLeast(0)
+                val key = CallDedupKey(
+                    peer = peer,
+                    isOutgoing = log.isOutgoing,
+                    status = safeStatus,
+                    durationSec = safeDuration,
+                    timestampMs = log.timestampMs
+                )
+                if (mode == BackupImportMode.MERGE && !existingKeys.add(key)) {
+                    skipped++
+                    continue
+                }
+                val cv = ContentValues().apply {
+                    put("peer", peer)
+                    put("is_outgoing", if (log.isOutgoing) 1 else 0)
+                    put("status", safeStatus)
+                    put("duration_sec", safeDuration)
+                    put("reason", log.reason)
+                    put("timestamp_ms", log.timestampMs)
+                }
+                insert(TABLE_CALL_LOGS, null, cv)
+                inserted++
+            }
+        }
+        return ImportTableStats(inserted = inserted, skipped = skipped)
     }
 }

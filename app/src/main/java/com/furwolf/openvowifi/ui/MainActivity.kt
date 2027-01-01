@@ -5,8 +5,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -19,22 +21,49 @@ import androidx.compose.runtime.setValue
 import com.furwolf.openvowifi.data.CallLogRepository
 import com.furwolf.openvowifi.data.SmsRepository
 import com.furwolf.openvowifi.data.VoWiFiConfig
+import com.furwolf.openvowifi.data.backup.BackupCrypto
+import com.furwolf.openvowifi.data.backup.BackupException
+import com.furwolf.openvowifi.data.backup.BackupImportMode
+import com.furwolf.openvowifi.data.backup.BackupPayload
+import com.furwolf.openvowifi.data.backup.DataBackupManager
 import com.furwolf.openvowifi.ike.IkeV2EpdgClient
 import com.furwolf.openvowifi.ims.ImsSipClient
 import com.furwolf.openvowifi.service.VoWiFiForegroundService
 import com.furwolf.openvowifi.sim.OmapiUsimClient
 import com.furwolf.openvowifi.sim.SimProbeEngine
+import com.furwolf.openvowifi.ui.screens.BackupUiState
+import com.furwolf.openvowifi.ui.screens.ImportPasswordPrompt
+import com.furwolf.openvowifi.ui.screens.ImportPreviewPrompt
 import com.furwolf.openvowifi.ui.screens.OpenVoWiFiActions
 import com.furwolf.openvowifi.ui.screens.OpenVoWiFiApp
 import com.furwolf.openvowifi.ui.screens.OpenVoWiFiUiState
 import com.furwolf.openvowifi.ui.theme.OpenVoWiFiTheme
+import java.io.ByteArrayOutputStream
+import java.util.Arrays
 import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
 
     private lateinit var repo: SmsRepository
     private lateinit var callLogRepo: CallLogRepository
+    private lateinit var backupManager: DataBackupManager
     private var uiState by mutableStateOf(OpenVoWiFiUiState())
+
+    private class PendingExportRequest(
+        val password: CharArray,
+        val includeSms: Boolean,
+        val includeCallLogs: Boolean,
+        val includeConfig: Boolean
+    ) {
+        fun clearPassword() {
+            Arrays.fill(password, '\u0000')
+        }
+    }
+
+    private var pendingExportRequest: PendingExportRequest? = null
+    private var pendingImportDisplayName: String = ""
+    private var pendingImportRawBytes: ByteArray? = null
+    private var pendingImportPayload: BackupPayload? = null
 
     private var pendingDialNumber: String? = null
     private var pendingAnswerCallId: String? = null
@@ -48,6 +77,26 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
     ) { granted ->
         refreshPermissions()
         if (granted) VoWiFiForegroundService.instance?.refreshForegroundNotification()
+    }
+
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val req = pendingExportRequest
+        pendingExportRequest = null
+        if (req == null) return@registerForActivityResult
+        if (uri == null) {
+            req.clearPassword()
+            return@registerForActivityResult
+        }
+        executeExportBackup(uri, req)
+    }
+
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        loadImportBackupFile(uri)
     }
 
     private val micPermLauncher = registerForActivityResult(
@@ -250,6 +299,56 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             cm.setPrimaryClip(ClipData.newPlainText(label, text))
             Toast.makeText(this@MainActivity, "已复制$label", Toast.LENGTH_SHORT).show()
         }
+
+        override fun onOpenExportBackup() {
+            if (uiState.backup.busyMessage != null) return
+            uiState = uiState.copy(backup = uiState.backup.copy(showExportDialog = true))
+        }
+
+        override fun onDismissExportBackup() {
+            uiState = uiState.copy(backup = uiState.backup.copy(showExportDialog = false))
+        }
+
+        override fun onConfirmExportBackup(
+            password: CharArray,
+            includeSms: Boolean,
+            includeCallLogs: Boolean,
+            includeConfig: Boolean
+        ) {
+            uiState = uiState.copy(backup = uiState.backup.copy(showExportDialog = false))
+            pendingExportRequest?.clearPassword()
+            pendingExportRequest = PendingExportRequest(
+                password = password,
+                includeSms = includeSms,
+                includeCallLogs = includeCallLogs,
+                includeConfig = includeConfig
+            )
+            repo.saveConfig(uiState.config)
+            exportBackupLauncher.launch(DataBackupManager.defaultBackupFileName())
+        }
+
+        override fun onStartImportBackup() {
+            if (uiState.backup.busyMessage != null) return
+            clearImportSession()
+            importBackupLauncher.launch(arrayOf("*/*"))
+        }
+
+        override fun onDismissImportBackup() {
+            clearImportSession()
+        }
+
+        override fun onDecryptImportBackup(password: CharArray) {
+            executeDecryptImportBackup(password)
+        }
+
+        override fun onConfirmImportBackup(
+            includeSms: Boolean,
+            includeCallLogs: Boolean,
+            includeConfig: Boolean,
+            mode: BackupImportMode
+        ) {
+            executeApplyImportBackup(includeSms, includeCallLogs, includeConfig, mode)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -257,6 +356,7 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
         enableEdgeToEdge()
         repo = SmsRepository(this)
         callLogRepo = CallLogRepository(this)
+        backupManager = DataBackupManager(repo, callLogRepo)
         uiState = uiState.copy(config = repo.loadConfig())
         micRequestInFlight = savedInstanceState?.getBoolean("micRequestInFlight") == true
         pendingDialNumber = savedInstanceState?.getString("pendingDialNumber")
@@ -321,6 +421,14 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
     override fun onStop() {
         super.onStop()
         VoWiFiForegroundService.removeListener(this)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        pendingExportRequest?.clearPassword()
+        pendingExportRequest = null
+        pendingImportRawBytes = null
+        pendingImportPayload = null
     }
 
     override fun onPostResume() {
@@ -500,6 +608,289 @@ class MainActivity : ComponentActivity(), VoWiFiForegroundService.Listener {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         val micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         uiState = uiState.copy(hasNotifPermission = notifOk, hasMicPermission = micOk)
+    }
+
+    // =========================================================================
+    // 加密备份与恢复辅助方法
+    // =========================================================================
+
+    private fun clearImportSession() {
+        pendingImportRawBytes = null
+        pendingImportPayload = null
+        pendingImportDisplayName = ""
+        uiState = uiState.copy(
+            backup = uiState.backup.copy(
+                importPasswordPrompt = null,
+                importPreviewPrompt = null
+            )
+        )
+    }
+
+    private fun currentAppVersionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+    } catch (_: Throwable) {
+        ""
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = c.getString(idx)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "backup.ovwbak"
+    }
+
+    private fun readUriBytesBounded(uri: Uri, maxBytes: Int): ByteArray {
+        val input = contentResolver.openInputStream(uri)
+            ?: throw BackupException(BackupException.ErrorCode.IO_ERROR, "无法打开所选备份文件")
+        return input.use { stream ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw BackupException(
+                        BackupException.ErrorCode.PAYLOAD_TOO_LARGE,
+                        "备份文件体积超过 50 MB 限制"
+                    )
+                }
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
+        }
+    }
+
+    private fun executeExportBackup(uri: Uri, req: PendingExportRequest) {
+        val appVer = currentAppVersionName()
+        uiState = uiState.copy(
+            backup = uiState.backup.copy(busyMessage = "正在加密导出...")
+        )
+        Thread({
+            try {
+                val bundle = backupManager.exportEncrypted(
+                    includeSms = req.includeSms,
+                    includeCallLogs = req.includeCallLogs,
+                    includeConfig = req.includeConfig,
+                    password = req.password,
+                    appVersion = appVer
+                )
+                val outStream = contentResolver.openOutputStream(uri, "wt")
+                    ?: throw BackupException(BackupException.ErrorCode.IO_ERROR, "无法写入目标文件")
+                outStream.use { os ->
+                    os.write(bundle.encryptedBytes)
+                    os.flush()
+                }
+                val summaryParts = buildList {
+                    if (req.includeSms) add("短信 ${bundle.smsCount} 条")
+                    if (req.includeCallLogs) add("通话 ${bundle.callLogCount} 条")
+                    if (bundle.configIncluded) add("配置")
+                }
+                val msg = "加密导出成功：${summaryParts.joinToString("、")}"
+                runOnUiThread {
+                    uiState = uiState.copy(backup = BackupUiState())
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Throwable) {
+                val errMsg = if (e is BackupException) e.message else "导出失败：${e.message}"
+                runOnUiThread {
+                    uiState = uiState.copy(backup = BackupUiState())
+                    Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                req.clearPassword()
+            }
+        }, "VoWiFi-ExportBackup").start()
+    }
+
+    private fun loadImportBackupFile(uri: Uri) {
+        uiState = uiState.copy(
+            backup = uiState.backup.copy(busyMessage = "正在读取并校验备份文件...")
+        )
+        Thread({
+            try {
+                val displayName = resolveDisplayName(uri)
+                val rawBytes = readUriBytesBounded(uri, BackupCrypto.MAX_BACKUP_FILE_BYTES)
+                backupManager.inspectEncryptedHeader(rawBytes)
+                runOnUiThread {
+                    pendingImportDisplayName = displayName
+                    pendingImportRawBytes = rawBytes
+                    pendingImportPayload = null
+                    uiState = uiState.copy(
+                        backup = BackupUiState(
+                            importPasswordPrompt = ImportPasswordPrompt(
+                                displayName = displayName,
+                                fileSizeBytes = rawBytes.size.toLong()
+                            )
+                        )
+                    )
+                }
+            } catch (e: Throwable) {
+                val errMsg = if (e is BackupException) e.message else "读取备份文件失败：${e.message}"
+                runOnUiThread {
+                    clearImportSession()
+                    uiState = uiState.copy(backup = BackupUiState())
+                    Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "VoWiFi-LoadBackup").start()
+    }
+
+    private fun executeDecryptImportBackup(password: CharArray) {
+        val rawBytes = pendingImportRawBytes
+        val displayName = pendingImportDisplayName
+        if (rawBytes == null) {
+            Arrays.fill(password, '\u0000')
+            clearImportSession()
+            return
+        }
+        uiState = uiState.copy(
+            backup = uiState.backup.copy(
+                busyMessage = "正在解密...",
+                importPasswordPrompt = null
+            )
+        )
+        Thread({
+            try {
+                val payload = backupManager.decryptBackup(rawBytes, password)
+                val configPreview = payload.config?.let { cfg ->
+                    "SIM${cfg.normalizedSimSlot} · APN: ${cfg.apn.ifBlank { "ims" }}"
+                }
+                runOnUiThread {
+                    pendingImportPayload = payload
+                    pendingImportRawBytes = null
+                    uiState = uiState.copy(
+                        backup = BackupUiState(
+                            importPreviewPrompt = ImportPreviewPrompt(
+                                displayName = displayName,
+                                exportedAtMs = payload.exportedAtMs,
+                                appVersion = payload.appVersion,
+                                smsCount = payload.smsMessages?.size,
+                                callLogCount = payload.callLogs?.size,
+                                configPreview = configPreview
+                            )
+                        )
+                    )
+                }
+            } catch (e: BackupException) {
+                runOnUiThread {
+                    if (e.code == BackupException.ErrorCode.WRONG_PASSWORD_OR_CORRUPTED) {
+                        uiState = uiState.copy(
+                            backup = BackupUiState(
+                                importPasswordPrompt = ImportPasswordPrompt(
+                                    displayName = displayName,
+                                    fileSizeBytes = rawBytes.size.toLong(),
+                                    errorMessage = e.message
+                                )
+                            )
+                        )
+                    } else {
+                        clearImportSession()
+                        uiState = uiState.copy(backup = BackupUiState())
+                        Toast.makeText(this, e.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    clearImportSession()
+                    uiState = uiState.copy(backup = BackupUiState())
+                    Toast.makeText(this, "解密失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                Arrays.fill(password, '\u0000')
+            }
+        }, "VoWiFi-DecryptBackup").start()
+    }
+
+    private fun executeApplyImportBackup(
+        includeSms: Boolean,
+        includeCallLogs: Boolean,
+        includeConfig: Boolean,
+        mode: BackupImportMode
+    ) {
+        val payload = pendingImportPayload ?: return
+        val prevSimSlot = uiState.config.normalizedSimSlot
+        uiState = uiState.copy(
+            backup = BackupUiState(busyMessage = "正在导入数据到本地数据库...")
+        )
+        Thread({
+            try {
+                val result = backupManager.applyBackup(
+                    payload = payload,
+                    includeSms = includeSms,
+                    includeCallLogs = includeCallLogs,
+                    includeConfig = includeConfig,
+                    mode = mode
+                )
+                val latestConfig = repo.loadConfig()
+                val summaryParts = buildList {
+                    result.smsStats?.let { st ->
+                        if (mode == BackupImportMode.MERGE && st.skipped > 0) {
+                            add("短信新增 ${st.inserted} 条（跳过重复 ${st.skipped} 条）")
+                        } else {
+                            add("短信 ${st.inserted} 条")
+                        }
+                    }
+                    result.callLogStats?.let { st ->
+                        if (mode == BackupImportMode.MERGE && st.skipped > 0) {
+                            add("通话新增 ${st.inserted} 条（跳过重复 ${st.skipped} 条）")
+                        } else {
+                            add("通话 ${st.inserted} 条")
+                        }
+                    }
+                    if (result.configImported) add("配置已更新")
+                }
+                val summaryText = if (summaryParts.isEmpty()) {
+                    "未导入任何数据"
+                } else {
+                    "导入完成：${summaryParts.joinToString("、")}"
+                }
+
+                runOnUiThread {
+                    pendingImportPayload = null
+                    pendingImportRawBytes = null
+                    pendingImportDisplayName = ""
+
+                    val currentPeer = uiState.activeChatPeer
+                    val updatedPeerMessages = if (currentPeer != null) repo.getMessages(currentPeer) else emptyList()
+                    val keepActivePeer = currentPeer != null && updatedPeerMessages.isNotEmpty()
+                    val simSlotChanged = result.configImported && latestConfig.normalizedSimSlot != prevSimSlot
+
+                    uiState = uiState.copy(
+                        config = latestConfig,
+                        activeChatPeer = if (keepActivePeer) currentPeer else null,
+                        chatMessages = if (keepActivePeer) updatedPeerMessages else emptyList(),
+                        conversations = repo.getConversations(),
+                        totalUnread = repo.getTotalUnreadCount(),
+                        callLogs = callLogRepo.getCallLogs(),
+                        defaultEpdgHint = if (simSlotChanged) "" else uiState.defaultEpdgHint,
+                        learnedSmsc = if (simSlotChanged) null else uiState.learnedSmsc,
+                        backup = BackupUiState()
+                    )
+                    VoWiFiForegroundService.instance?.refreshForegroundNotification()
+                    if (simSlotChanged && VoWiFiForegroundService.currentState == VoWiFiForegroundService.ConnState.OFFLINE) {
+                        runReadProfile()
+                    }
+                    Toast.makeText(this, summaryText, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    clearImportSession()
+                    uiState = uiState.copy(backup = BackupUiState())
+                    Toast.makeText(this, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "VoWiFi-ApplyBackup").start()
     }
 
     private fun runReadProfile() {

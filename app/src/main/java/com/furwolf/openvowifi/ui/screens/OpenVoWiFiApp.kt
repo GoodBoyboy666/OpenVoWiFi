@@ -71,6 +71,7 @@ import com.furwolf.openvowifi.data.CallLogEntity
 import com.furwolf.openvowifi.data.ConversationSummary
 import com.furwolf.openvowifi.data.SmsMessageEntity
 import com.furwolf.openvowifi.data.VoWiFiConfig
+import com.furwolf.openvowifi.data.backup.BackupImportMode
 import com.furwolf.openvowifi.ims.ImsSipClient
 import com.furwolf.openvowifi.service.VoWiFiForegroundService
 import kotlinx.coroutines.delay
@@ -98,7 +99,8 @@ data class OpenVoWiFiUiState(
     val config: VoWiFiConfig = VoWiFiConfig(),
     val hasNotifPermission: Boolean = true,
     val hasMicPermission: Boolean = true,
-    val logLines: List<String> = emptyList()
+    val logLines: List<String> = emptyList(),
+    val backup: BackupUiState = BackupUiState()
 ) {
     val activeSimSlot: Int
         get() = if (connState == VoWiFiForegroundService.ConnState.OFFLINE) {
@@ -136,6 +138,13 @@ interface OpenVoWiFiActions {
     fun onRequestMicPermission()
     fun onClearLogs()
     fun onCopyText(label: String, text: String)
+    fun onOpenExportBackup()
+    fun onDismissExportBackup()
+    fun onConfirmExportBackup(password: CharArray, includeSms: Boolean, includeCallLogs: Boolean, includeConfig: Boolean)
+    fun onStartImportBackup()
+    fun onDismissImportBackup()
+    fun onDecryptImportBackup(password: CharArray)
+    fun onConfirmImportBackup(includeSms: Boolean, includeCallLogs: Boolean, includeConfig: Boolean, mode: BackupImportMode)
 }
 
 @Composable
@@ -264,7 +273,14 @@ fun OpenVoWiFiApp(
                             onTestEpdg = actions::onTestEpdg,
                             onRunSimProbe = actions::onRunSimProbe,
                             onTestEnvelope = actions::onTestEnvelope,
-                            onRequestNotifPermission = actions::onRequestNotifPermission
+                            onRequestNotifPermission = actions::onRequestNotifPermission,
+                            onOpenExportBackup = actions::onOpenExportBackup,
+                            onDismissExportBackup = actions::onDismissExportBackup,
+                            onConfirmExportBackup = actions::onConfirmExportBackup,
+                            onStartImportBackup = actions::onStartImportBackup,
+                            onDismissImportBackup = actions::onDismissImportBackup,
+                            onDecryptImportBackup = actions::onDecryptImportBackup,
+                            onConfirmImportBackup = actions::onConfirmImportBackup
                         )
                         3 -> LogScreen(
                             lines = state.logLines,
