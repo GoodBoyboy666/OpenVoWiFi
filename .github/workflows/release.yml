@@ -69,7 +69,7 @@ jobs:
             gradle :app:assembleRelease -PappVersionName="${{ steps.tag_meta.outputs.version_name }}" --no-daemon
           fi
 
-      - name: Prepare release artifacts
+      - name: Prepare unsigned release artifact
         id: artifact
         shell: bash
         run: |
@@ -89,6 +89,89 @@ jobs:
           (cd release-artifacts && sha256sum "OpenVoWiFi-${TAG}-unsigned.apk" > "OpenVoWiFi-${TAG}-unsigned.apk.sha256")
           ls -lh release-artifacts
 
+      - name: Sign Release APK
+        id: sign_apk
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MISSING_SECRETS=()
+          if [ -z "${SIGNING_KEYSTORE_BASE64}" ]; then MISSING_SECRETS+=(SIGNING_KEYSTORE_BASE64); fi
+          if [ -z "${SIGNING_KEYSTORE_PASSWORD}" ]; then MISSING_SECRETS+=(SIGNING_KEYSTORE_PASSWORD); fi
+          if [ -z "${SIGNING_KEY_ALIAS}" ]; then MISSING_SECRETS+=(SIGNING_KEY_ALIAS); fi
+          if [ -z "${SIGNING_KEY_PASSWORD}" ]; then MISSING_SECRETS+=(SIGNING_KEY_PASSWORD); fi
+          if [ "${#MISSING_SECRETS[@]}" -gt 0 ]; then
+            echo "::error::Missing required signing secret(s): ${MISSING_SECRETS[*]}"
+            exit 1
+          fi
+
+          TAG="${{ steps.tag_meta.outputs.tag }}"
+          UNSIGNED_APK="release-artifacts/OpenVoWiFi-${TAG}-unsigned.apk"
+          SIGNED_APK="release-artifacts/OpenVoWiFi-${TAG}-signed.apk"
+
+          BUILD_TOOLS_DIR=""
+          if [ -d "${ANDROID_HOME:-}/build-tools" ]; then
+            BUILD_TOOLS_DIR="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          if [ -z "${BUILD_TOOLS_DIR}" ] || [ ! -x "${BUILD_TOOLS_DIR}/apksigner" ] || [ ! -x "${BUILD_TOOLS_DIR}/zipalign" ]; then
+            echo "::error::Android SDK build-tools (apksigner/zipalign) not found under ${ANDROID_HOME:-}/build-tools"
+            exit 1
+          fi
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          echo "Using build-tools: ${BUILD_TOOLS_DIR}"
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/release-signing.keystore"
+          ALIGNED_APK="${RUNNER_TEMP}/app-release-aligned.apk"
+          trap 'rm -f "${KEYSTORE_PATH}" "${ALIGNED_APK}"' EXIT
+
+          printf '%s' "${SIGNING_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+          chmod 600 "${KEYSTORE_PATH}"
+
+          INPUT_APK="${UNSIGNED_APK}"
+          ZIPALIGN_HELP="$("${ZIPALIGN}" 2>&1 || true)"
+          if [[ "${ZIPALIGN_HELP}" == *"-P "* ]]; then
+            if ! "${ZIPALIGN}" -c -P 16 4 "${UNSIGNED_APK}" >/dev/null 2>&1; then
+              "${ZIPALIGN}" -P 16 -f 4 "${UNSIGNED_APK}" "${ALIGNED_APK}"
+              INPUT_APK="${ALIGNED_APK}"
+            fi
+          else
+            if ! "${ZIPALIGN}" -c -p 4 "${UNSIGNED_APK}" >/dev/null 2>&1; then
+              "${ZIPALIGN}" -p -f 4 "${UNSIGNED_APK}" "${ALIGNED_APK}"
+              INPUT_APK="${ALIGNED_APK}"
+            fi
+          fi
+
+          "${APKSIGNER}" sign \
+            --ks "${KEYSTORE_PATH}" \
+            --ks-key-alias "${SIGNING_KEY_ALIAS}" \
+            --ks-pass env:SIGNING_KEYSTORE_PASSWORD \
+            --key-pass env:SIGNING_KEY_PASSWORD \
+            --out "${SIGNED_APK}" \
+            "${INPUT_APK}"
+          rm -f "${SIGNED_APK}.idsig"
+
+          VERIFY_OUTPUT="$("${APKSIGNER}" verify --print-certs "${SIGNED_APK}")"
+          echo "${VERIFY_OUTPUT}"
+
+          CERT_SHA1="$(printf '%s\n' "${VERIFY_OUTPUT}" | awk -F': ' '/Signer #1 certificate SHA-1 digest:/ && !found {gsub(/[[:space:]]/, "", $2); print toupper($2); found=1}')"
+          CERT_SHA256="$(printf '%s\n' "${VERIFY_OUTPUT}" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ && !found {gsub(/[[:space:]]/, "", $2); print toupper($2); found=1}')"
+          if [ -z "${CERT_SHA1}" ]; then
+            echo "::error::Failed to extract signing certificate SHA-1 digest"
+            exit 1
+          fi
+
+          echo "cert_sha1=${CERT_SHA1}" >> "${GITHUB_OUTPUT}"
+          echo "cert_sha256=${CERT_SHA256}" >> "${GITHUB_OUTPUT}"
+
+          (cd release-artifacts && sha256sum "OpenVoWiFi-${TAG}-signed.apk" > "OpenVoWiFi-${TAG}-signed.apk.sha256")
+          ls -lh release-artifacts
+
       - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -96,6 +179,8 @@ jobs:
         run: |
           TAG="${{ steps.tag_meta.outputs.tag }}"
           IS_PRERELEASE="${{ steps.tag_meta.outputs.is_prerelease }}"
+          CERT_SHA1="${{ steps.sign_apk.outputs.cert_sha1 }}"
+          CERT_SHA256="${{ steps.sign_apk.outputs.cert_sha256 }}"
 
           EXTRA_FLAGS=()
           if [ "${IS_PRERELEASE}" = "true" ]; then
@@ -104,11 +189,19 @@ jobs:
 
           NOTES_FILE="release-notes.md"
           cat <<EOF > "${NOTES_FILE}"
-          > **注意**：本安装包为**未签名（unsigned）** Release 产物，安装前请先使用您的 eUICC/SIM 卡 ARA-M 所授权的证书对 APK 进行签名。
+          > **安装包说明**：
+          > - \`OpenVoWiFi-${TAG}-signed.apk\`：已签名 Release 安装包，可直接安装；若您的 eUICC/SIM 卡支持自定义 ARA-M，可将下方签名证书 SHA-1 写入卡片访问规则。
+          > - \`OpenVoWiFi-${TAG}-unsigned.apk\`：未签名 Release 产物，安装前请先使用您的 eUICC/SIM 卡 ARA-M 所授权的证书对 APK 进行签名。
+          >
+          > **签名证书指纹（\`signed\` 版本）**：
+          > - SHA-1: \`${CERT_SHA1}\`
+          > - SHA-256: \`${CERT_SHA256}\`
 
           EOF
 
           gh release create "${TAG}" \
+            release-artifacts/OpenVoWiFi-"${TAG}"-signed.apk \
+            release-artifacts/OpenVoWiFi-"${TAG}"-signed.apk.sha256 \
             release-artifacts/OpenVoWiFi-"${TAG}"-unsigned.apk \
             release-artifacts/OpenVoWiFi-"${TAG}"-unsigned.apk.sha256 \
             --draft \
