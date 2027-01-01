@@ -1,15 +1,15 @@
 # OpenVoWiFi — 免 Root Android 独立 VoWiFi 客户端
 
-纯 Kotlin + Jetpack Compose (Material 3) 实现、**零 NDK 编译、不占用 Android `VpnService`（不与现有 VPN/代理冲突）、不接管系统电话**的独立 VoWiFi 客户端。
+Kotlin + Jetpack Compose (Material 3) 实现的免 Root 独立 VoWiFi 客户端。
 
 适用于搭配支持 OMAPI USIM 访问的可移动 eUICC / 实体 eSIM 卡（支持自定义 ARA-M 或社区签名白名单）的 Android 9+ 设备。
 
 ## 主要特性
 * **纯用户态 ePDG IKEv2 隧道**：通过 Android OMAPI 读取 `EF_IMSI` / `EF_AD` / `EF_SMSP` 与可选 ISIM，驱动卡内硬件完成 **EAP-AKA (RFC 4187)** / **EAP-AKA' (RFC 5448)** 鉴权，支持 DH Group 2/14/15/16/19/20、AES-CBC / AES-GCM、RFC 7383 分片重组与 SQN 自动同步。
-* **纯用户态 ESP / IP / UDP / TCP / 内层 SIP IPsec 栈**：直接复用 UDP 4500 Socket，不占用系统 VPN；自动适配 IPv4/IPv6、SIP over TCP/UDP 与 RFC 3329 `ipsec-3gpp` 内层传输模式 IPsec；内置 IKEv2 DPD、NAT-T 与 TCP CRLF 保活。
+* **纯用户态 ESP / IP / UDP / TCP / 内层 SIP IPsec 栈**：复用 UDP 4500 Socket，无需占用系统 VPN；自动适配 IPv4/IPv6、SIP over TCP/UDP 与 RFC 3329 `ipsec-3gpp` 内层传输模式 IPsec；内置 IKEv2 DPD、NAT-T 与 TCP CRLF 保活。
 * **完整 SMS over IMS 收发**：支持中英文及超长短信自动拼接/拆分（UDH `0x00`/`0x08`）、本地 SQLite 会话持久化、运营商 `RP-ACK`/`RP-ERROR` 送达状态追踪、系统通知弹窗与一键复制验证码。
-* **应用内 VoWiFi 语音通话**：支持主动拨号、来电响铃接听/拒接、早期媒体彩铃（`183` + `100rel/PRACK`）、静音、免提切换与 **RFC 4733 DTMF** 按键；直接调用 Android 原生 `MediaCodec` 实现 **AMR-WB 16kHz (HD)** 与 **AMR-NB 8kHz**（兼容 RFC 4867 `octet-align=1/0`），并内置 G.711 PCMU/PCMA 兜底。
-* **前台服务后台保活**：适配 Android 14/15 `remoteMessaging|microphone` 前台服务类型，切后台与锁屏持续在线。
+* **应用内 VoWiFi 语音通话**：支持主动拨号、来电响铃接听/拒接、早期媒体彩铃（`183` + `100rel/PRACK`）、静音、免提切换与 **RFC 4733 DTMF** 按键；调用 Android 原生 `MediaCodec` 实现 **AMR-WB 16kHz (HD)** 与 **AMR-NB 8kHz**（兼容 RFC 4867 `octet-align=1/0`），并内置 G.711 PCMU/PCMA。
+* **前台服务后台保活**：适配 Android 14/15 `remoteMessaging|microphone` 前台服务类型，切后台与锁屏时将持续在线。
 
 ## 代码结构
 ```text
@@ -37,11 +37,11 @@ com.furwolf.openvowifi
 └── util/     HexUtils.kt                  # 十六进制与 APDU 状态字转换工具
 ```
 
-## 编译与签名说明
-1. 使用 Android Studio 打开工程目录即可直接同步编译（无外部依赖）。
-2. **关于 OMAPI 权限（重要）**：
+## 签名说明
+**OMAPI 权限（重要）**：
    * Android OMAPI 会依据 SIM/eUICC 卡内的 **ARA-M** 访问规则校验应用签名证书 SHA-1。
-   * 请使用你的 eUICC 卡片 ARA-M 所放行的签名证书打包（例如使用支持自定义 ARA-M 的卡片并写入本应用签名 SHA-1，或在卡片支持的情况下使用对应社区签名证书）。
+   * 如果你的 eUICC 卡片支持自定义 ARA-M，则请将本APK签名的SHA-1（`F4493AE7BE9412C65E354BCD1B89DDB0EF1F2219`）添加进卡片的ARA-M访问规则。
+   * 如果不支持自定义 ARA-M，则请使用你的 eUICC 卡片 ARA-M 所放行的签名证书签名APK。
    * 应用内置「配置 → SIM / OMAPI 诊断」工具，可查看当前应用的 SHA-1 指纹并检测卡片是否放行了 USIM AKA 鉴权通道。
 
 ## 使用说明
