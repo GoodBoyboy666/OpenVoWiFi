@@ -1,15 +1,22 @@
 package com.furwolf.openvowifi.data.backup
 
 import com.furwolf.openvowifi.data.CallLogRepository
+import com.furwolf.openvowifi.data.ConfigRepository
 import com.furwolf.openvowifi.data.SmsRepository
+import com.furwolf.openvowifi.data.local.DatabaseTransactionRunner
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import javax.inject.Inject
+import javax.inject.Singleton
 
-class DataBackupManager(
+@Singleton
+class DataBackupManager @Inject constructor(
     private val smsRepo: SmsRepository,
     private val callLogRepo: CallLogRepository,
+    private val configRepo: ConfigRepository,
+    private val transactionRunner: DatabaseTransactionRunner,
     private val crypto: BackupCrypto = BackupCrypto()
 ) {
     companion object {
@@ -23,7 +30,7 @@ class DataBackupManager(
         }
     }
 
-    fun exportEncrypted(
+    suspend fun exportEncrypted(
         includeSms: Boolean,
         includeCallLogs: Boolean,
         includeConfig: Boolean,
@@ -43,7 +50,7 @@ class DataBackupManager(
         } else {
             null
         }
-        val config = if (includeConfig) smsRepo.loadConfig() else null
+        val config = if (includeConfig) configRepo.getConfig() else null
 
         val payload = BackupPayload(
             exportedAtMs = System.currentTimeMillis(),
@@ -70,25 +77,28 @@ class DataBackupManager(
         return BackupJsonCodec.decode(jsonBytes)
     }
 
-    fun applyBackup(
+    suspend fun applyBackup(
         payload: BackupPayload,
         includeSms: Boolean,
         includeCallLogs: Boolean,
         includeConfig: Boolean,
         mode: BackupImportMode
     ): BackupImportResult {
-        val smsStats = if (includeSms && payload.smsMessages != null) {
-            smsRepo.importMessages(payload.smsMessages, mode)
+        val smsToImport = if (includeSms) payload.smsMessages else null
+        val callsToImport = if (includeCallLogs) payload.callLogs else null
+
+        val (smsStats, callLogStats) = if (smsToImport != null || callsToImport != null) {
+            transactionRunner.runInTransaction {
+                val smsResult = smsToImport?.let { smsRepo.importMessages(it, mode) }
+                val callResult = callsToImport?.let { callLogRepo.importCallLogs(it, mode) }
+                smsResult to callResult
+            }
         } else {
-            null
+            null to null
         }
-        val callLogStats = if (includeCallLogs && payload.callLogs != null) {
-            callLogRepo.importCallLogs(payload.callLogs, mode)
-        } else {
-            null
-        }
+
         val configImported = if (includeConfig && payload.config != null) {
-            smsRepo.saveConfig(payload.config)
+            configRepo.saveConfig(payload.config)
             true
         } else {
             false

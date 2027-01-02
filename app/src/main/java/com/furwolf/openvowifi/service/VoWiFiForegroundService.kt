@@ -1,17 +1,5 @@
 package com.furwolf.openvowifi.service
 
-import com.furwolf.openvowifi.R
-import com.furwolf.openvowifi.data.CallLogRepository
-import com.furwolf.openvowifi.data.SmsRepository
-import com.furwolf.openvowifi.data.VoWiFiConfig
-import com.furwolf.openvowifi.ike.IkeV2EpdgClient
-import com.furwolf.openvowifi.ims.ImsSipClient
-import com.furwolf.openvowifi.ims.Sms3gppCodec
-import com.furwolf.openvowifi.media.RtpAudioEngine
-import com.furwolf.openvowifi.sim.OmapiUsimClient
-import com.furwolf.openvowifi.tunnel.EspTunnel
-import com.furwolf.openvowifi.ui.MainActivity
-
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
@@ -20,7 +8,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
@@ -37,34 +24,50 @@ import android.os.Looper
 import android.os.PowerManager
 import android.widget.Toast
 import androidx.core.net.toUri
+import com.furwolf.openvowifi.R
+import com.furwolf.openvowifi.data.CallLogRepository
+import com.furwolf.openvowifi.data.ConfigRepository
+import com.furwolf.openvowifi.data.PeerNormalizer
+import com.furwolf.openvowifi.data.SmsRepository
+import com.furwolf.openvowifi.data.local.DatabaseMigrationCoordinator
+import com.furwolf.openvowifi.ims.ImsSipClient
+import com.furwolf.openvowifi.ims.Sms3gppCodec
+import com.furwolf.openvowifi.media.RtpAudioEngine
+import com.furwolf.openvowifi.sim.IkeV2EpdgClientFactory
+import com.furwolf.openvowifi.sim.OmapiUsimClient
+import com.furwolf.openvowifi.sim.UsimClientFactory
+import com.furwolf.openvowifi.tunnel.EspTunnel
+import com.furwolf.openvowifi.ui.MainActivity
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.DatagramSocket
 import java.util.TreeMap
 import java.util.UUID
-import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.inject.Inject
 
 /**
- * VoWiFi 短信前台保活服务：
+ * VoWiFi 短信与通话前台保活服务：
  * - 将 OMAPI / EspTunnel / ImsSipClient 生命周期独立于 Activity，锁屏/切后台持续在线
  * - 自动拼接长短信 (Multipart SMS UDH 0x00 / 0x08，含 15 秒残片兜底防丢信)
- * - 自动持久化到 SQLite，并在系统通知栏弹窗提醒（支持一键复制验证码）
+ * - 通过 Hilt 注入 Room Repository 与状态流仓库，实现线程安全持久化与响应式状态同步
  */
-class VoWiFiForegroundService : Service() {
+@AndroidEntryPoint
+class VoWiFiForegroundService : Service(), VoWiFiServiceRuntime {
 
     enum class ConnState { OFFLINE, CONNECTING, ONLINE }
-
-    interface Listener {
-        fun onStateChanged(state: ConnState, statusText: String, phoneLabel: String)
-        fun onLogAppended(line: String)
-        fun onSmsDataChanged()
-        fun onCallLogsChanged()
-        fun onCallStateChanged(call: ImsSipClient.ActiveCallInfo?)
-        fun onCallEnded(reason: String)
-    }
 
     companion object {
         @Volatile private var lastCleanup: Thread? = null
@@ -90,62 +93,6 @@ class VoWiFiForegroundService : Service() {
 
         private val smsNotifIdCounter = AtomicInteger(2000)
         private val callNotifReqCounter = AtomicInteger(5100)
-        private val listeners = CopyOnWriteArraySet<Listener>()
-        private val logLock = Any()
-        private val logLines = ArrayDeque<String>(600)
-
-        @Volatile var instance: VoWiFiForegroundService? = null
-            private set
-        @Volatile var currentState: ConnState = ConnState.OFFLINE
-            private set
-        @Volatile var currentStatusText: String = "未上线"
-            private set
-        @Volatile var currentPhoneLabel: String = ""
-            private set
-        @Volatile var currentSimSlot: Int = VoWiFiConfig.SIM_SLOT_1
-            private set
-        @Volatile var currentLearnedSmsc: String? = null
-            private set
-        @Volatile var currentCall: ImsSipClient.ActiveCallInfo? = null
-            private set
-
-        fun addListener(l: Listener) {
-            listeners.add(l)
-        }
-
-        fun removeListener(l: Listener) {
-            listeners.remove(l)
-        }
-
-        fun getLogLinesSnapshot(): List<String> = synchronized(logLock) {
-            logLines.toList()
-        }
-
-        fun clearLogs() {
-            synchronized(logLock) { logLines.clear() }
-        }
-
-        fun appendGlobalLog(line: String) {
-            synchronized(logLock) {
-                if (logLines.size >= 800) logLines.removeFirst()
-                logLines.addLast(line)
-            }
-            for (l in listeners) l.onLogAppended(line)
-        }
-
-        fun startOnline(context: Context) {
-            val intent = Intent(context, VoWiFiForegroundService::class.java).apply {
-                action = ACTION_START
-            }
-            context.startForegroundService(intent)
-        }
-
-        fun stopOnline(context: Context) {
-            val intent = Intent(context, VoWiFiForegroundService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
-        }
 
         internal fun computeReconnectBackoffSec(attempt: Int): Long =
             minOf(30L, 3L shl (attempt - 1).coerceIn(0, 4))
@@ -160,11 +107,21 @@ class VoWiFiForegroundService : Service() {
         }
     }
 
-    private lateinit var repo: SmsRepository
-    private lateinit var callLogRepo: CallLogRepository
+    @Inject lateinit var smsRepo: SmsRepository
+    @Inject lateinit var callLogRepo: CallLogRepository
+    @Inject lateinit var configRepo: ConfigRepository
+    @Inject lateinit var migrationCoordinator: DatabaseMigrationCoordinator
+    @Inject lateinit var stateHolder: VoWiFiSessionStateHolder
+    @Inject lateinit var serviceBridge: ServiceRuntimeBridge
+    @Inject lateinit var usimClientFactory: UsimClientFactory
+    @Inject lateinit var ikeClientFactory: IkeV2EpdgClientFactory
+
     private lateinit var notifManager: NotificationManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var unreadObserverJob: Job? = null
+    @Volatile private var cachedUnreadCount: Int = 0
 
     private val sessionLock = Any()
     private val sessionGen = AtomicLong(0)
@@ -195,13 +152,17 @@ class VoWiFiForegroundService : Service() {
     )
     private val multipartMap = HashMap<String, MultipartBuffer>()
 
+    private val currentState: ConnState get() = stateHolder.sessionState.value.connState
+    private val currentStatusText: String get() = stateHolder.sessionState.value.statusText
+    private val currentSimSlot: Int get() = stateHolder.sessionState.value.serviceSimSlot
+    private val currentCall: ImsSipClient.ActiveCallInfo? get() = stateHolder.sessionState.value.activeCall
+
     override fun onCreate() {
         super.onCreate()
-        instance = this
-        repo = SmsRepository(this)
-        callLogRepo = CallLogRepository(this)
+        serviceBridge.attach(this)
         notifManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         ensureNotificationChannels()
+        ensureUnreadObserverStarted()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -239,17 +200,27 @@ class VoWiFiForegroundService : Service() {
                 START_STICKY
             }
 
-            ACTION_START -> synchronized(sessionLock) {
-                if (currentState != ConnState.OFFLINE) return@synchronized START_STICKY
-                userStopped = false
-                reconnectAttempt = 0
-                reconnectFuture?.cancel(false)
-                reconnectFuture = null
-                currentSimSlot = repo.loadConfig().normalizedSimSlot
-                val gen = sessionGen.incrementAndGet()
-                enterForeground()
-                connectAsync(gen, isReconnect = false)
-                START_STICKY
+            ACTION_START -> {
+                if (migrationCoordinator.isMigrationPending()) {
+                    mainHandler.post {
+                        Toast.makeText(applicationContext, "请先打开应用完成数据库升级", Toast.LENGTH_LONG).show()
+                    }
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                ensureUnreadObserverStarted()
+                synchronized(sessionLock) {
+                    if (currentState != ConnState.OFFLINE) return@synchronized START_STICKY
+                    userStopped = false
+                    reconnectAttempt = 0
+                    reconnectFuture?.cancel(false)
+                    reconnectFuture = null
+                    stateHolder.updateServiceSimSlot(configRepo.getConfig().normalizedSimSlot)
+                    val gen = sessionGen.incrementAndGet()
+                    enterForeground()
+                    connectAsync(gen, isReconnect = false)
+                    START_STICKY
+                }
             }
 
             else -> START_NOT_STICKY
@@ -258,46 +229,63 @@ class VoWiFiForegroundService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        serviceBridge.detach(this)
         teardownAsync(stopServiceAfter = false)
+        unreadObserverJob?.cancel()
+        unreadObserverJob = null
         scheduler.shutdownNow()
-        if (instance === this) instance = null
+        serviceScope.cancel()
     }
 
-    fun sendSmsAsync(destNumber: String, text: String, smscOverride: String = "") {
+    private fun ensureUnreadObserverStarted() {
+        if (unreadObserverJob != null || migrationCoordinator.isMigrationPending()) return
+        unreadObserverJob = serviceScope.launch {
+            smsRepo.observeTotalUnreadCount().collectLatest { unread ->
+                cachedUnreadCount = unread
+                refreshForegroundNotification()
+            }
+        }
+    }
+
+    override fun sendSmsAsync(destNumber: String, text: String, smscOverride: String) {
         val sip = activeSip
         if (sip == null || !sip.isRegistered) {
             mainHandler.post { Toast.makeText(applicationContext, "VoWiFi 尚未上线", Toast.LENGTH_SHORT).show() }
             return
         }
 
-        val normalizedPeer = SmsRepository.normalizePeer(destNumber)
-        val msgId = repo.insertOutgoing(normalizedPeer, text)
-        notifySmsChanged()
-
-        Thread({
+        val normalizedPeer = PeerNormalizer.normalize(destNumber)
+        serviceScope.launch {
             val wl = acquireShortWakeLock("VoWiFiSendSms", 15_000L)
+            var msgId = -1L
             try {
-                val cfg = repo.loadConfig()
-                val smsc = smscOverride.trim().ifEmpty { cfg.smscOverride }.ifEmpty { currentLearnedSmsc ?: "" }
+                msgId = smsRepo.insertOutgoing(normalizedPeer, text)
+                val cfg = configRepo.getConfig()
+                val smsc = smscOverride.trim()
+                    .ifEmpty { cfg.smscOverride }
+                    .ifEmpty { stateHolder.sessionState.value.learnedSmsc ?: "" }
                 val res = sip.sendSms(normalizedPeer, text, smsc)
-                repo.updateOutgoingSubmitted(msgId, res.lastRpMr, res.accepted)
-                notifySmsChanged()
+                smsRepo.updateOutgoingSubmitted(msgId, res.lastRpMr, res.accepted)
                 if (!res.accepted && res.error.isNotBlank()) {
                     mainHandler.post {
                         Toast.makeText(applicationContext, "发送失败: ${res.error}", Toast.LENGTH_LONG).show()
                     }
                 }
             } catch (e: Throwable) {
-                appendGlobalLog("❌ 发送短信异常: ${e.message}")
-                repo.updateOutgoingSubmitted(msgId, -1, false)
-                notifySmsChanged()
+                stateHolder.appendLog("❌ 发送短信异常: ${e.message}")
+                if (msgId > 0L) {
+                    try {
+                        smsRepo.updateOutgoingSubmitted(msgId, -1, false)
+                    } catch (_: Throwable) {
+                    }
+                }
             } finally {
                 releaseWakeLock(wl)
             }
-        }, "VoWiFi-SendSms").start()
+        }
     }
 
-    fun placeCall(destNumber: String): Unit = synchronized(sessionLock) {
+    override fun placeCall(destNumber: String): Unit = synchronized(sessionLock) {
         val sip = activeSip
         val tunnel = activeTunnel
         if (sip == null || tunnel == null || !sip.isRegistered) {
@@ -312,7 +300,7 @@ class VoWiFiForegroundService : Service() {
             try {
                 if (sip !== activeSip) return@Thread
                 val ok = sip.placeCall(destNumber) { localRtpPort ->
-                    RtpAudioEngine(applicationContext, tunnel, localRtpPort, ::appendGlobalLog)
+                    RtpAudioEngine(applicationContext, tunnel, localRtpPort, stateHolder::appendLog)
                 }
                 if (!ok) handleCallFailure(sip, "拨号")
             } catch (error: Throwable) {
@@ -321,10 +309,11 @@ class VoWiFiForegroundService : Service() {
         }, "VoWiFi-CallOut").start()
     }
 
-    fun answerCall(expectedCallId: String? = null): Boolean = synchronized(sessionLock) {
+    override fun answerCall(expectedCallId: String?): Boolean = synchronized(sessionLock) {
         val call = currentCall ?: return false
         if (call.state != ImsSipClient.CallState.INCOMING_RINGING ||
-            (expectedCallId != null && call.callId != expectedCallId)) return false
+            (expectedCallId != null && call.callId != expectedCallId)
+        ) return false
         val sip = activeSip ?: return false
         val tunnel = activeTunnel ?: return false
         if (!upgradeForegroundForCall(inCall = true)) {
@@ -337,7 +326,7 @@ class VoWiFiForegroundService : Service() {
             try {
                 if (sip !== activeSip) return@Thread
                 val ok = sip.answerIncomingCall(expectedCallId ?: call.callId) { localRtpPort ->
-                    RtpAudioEngine(applicationContext, tunnel, localRtpPort, ::appendGlobalLog)
+                    RtpAudioEngine(applicationContext, tunnel, localRtpPort, stateHolder::appendLog)
                 }
                 if (!ok) handleCallFailure(sip, "接听")
             } catch (error: Throwable) {
@@ -349,7 +338,7 @@ class VoWiFiForegroundService : Service() {
 
     private fun handleCallFailure(sip: ImsSipClient, action: String, error: Throwable? = null) {
         val message = "${action}失败：${error ?: "SIP 客户端返回 false"}"
-        ignoreErrors { appendGlobalLog(message) }
+        ignoreErrors { stateHolder.appendLog(message) }
         synchronized(sessionLock) {
             if (sip !== activeSip) return
             if (currentCall == null) ignoreErrors { upgradeForegroundForCall(inCall = false) }
@@ -359,9 +348,9 @@ class VoWiFiForegroundService : Service() {
         }
     }
 
-    fun rejectIncomingCallById(callId: String) = endCall(callId, rejectOnly = true)
+    override fun rejectIncomingCallById(callId: String) = endCall(callId, rejectOnly = true)
 
-    fun hangupCall(expectedCallId: String? = null) = endCall(expectedCallId, rejectOnly = false)
+    override fun hangupCall(expectedCallId: String?) = endCall(expectedCallId, rejectOnly = false)
 
     private fun endCall(expectedCallId: String?, rejectOnly: Boolean) {
         synchronized(sessionLock) {
@@ -382,33 +371,35 @@ class VoWiFiForegroundService : Service() {
 
     private fun promptMicrophoneRetry() {
         val message = "无法启动麦克风前台服务，请打开应用授予麦克风权限后重试"
-        appendGlobalLog(message)
+        stateHolder.appendLog(message)
         mainHandler.post { Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show() }
     }
 
-    fun sendDtmf(digit: Char) {
+    override fun sendDtmf(digit: Char) {
         activeSip?.sendDtmf(digit)
     }
 
-    fun toggleMute(): Boolean {
+    override fun toggleMute(): Boolean {
         val sip = activeSip ?: return false
         val next = !sip.isCallMuted()
         sip.setCallMuted(next)
+        stateHolder.updateAudioState(isMuted = next, isSpeakerOn = isSpeakerOn())
         return next
     }
 
     fun isMuted(): Boolean = activeSip?.isCallMuted() == true
 
-    fun toggleSpeaker(): Boolean {
+    override fun toggleSpeaker(): Boolean {
         val sip = activeSip ?: return false
         val next = !sip.isCallSpeakerOn()
         sip.setCallSpeaker(next)
+        stateHolder.updateAudioState(isMuted = isMuted(), isSpeakerOn = next)
         return next
     }
 
     fun isSpeakerOn(): Boolean = activeSip?.isCallSpeakerOn() == true
 
-    fun refreshForegroundNotification() = synchronized(sessionLock) {
+    override fun refreshForegroundNotification() = synchronized(sessionLock) {
         if (currentState != ConnState.OFFLINE) {
             notifManager.notify(NOTIF_ID_FG, buildStatusNotification(currentStatusText))
         }
@@ -418,7 +409,7 @@ class VoWiFiForegroundService : Service() {
 
     private fun connectAsync(gen: Long, isReconnect: Boolean) {
         if (!isCurrent(gen)) return
-        if (!isReconnect) clearLogs()
+        if (!isReconnect) stateHolder.clearLogs()
         updateState(ConnState.CONNECTING, "正在连接 ePDG...", "")
         if (isReconnect) refreshForegroundNotification()
 
@@ -435,16 +426,16 @@ class VoWiFiForegroundService : Service() {
             fun failed(reason: String) {
                 if (canRetry) scheduleAutoReconnect(gen, reason) else failAndStop(gen, reason)
             }
-            val log: (String) -> Unit = { if (isCurrent(gen)) appendGlobalLog(it) }
+            val log: (String) -> Unit = { if (isCurrent(gen)) stateHolder.appendLog(it) }
             try {
-                val cfg = repo.loadConfig()
+                val cfg = configRepo.getConfig()
                 val simSlot = cfg.normalizedSimSlot
-                currentSimSlot = simSlot
+                stateHolder.updateServiceSimSlot(simSlot)
                 log("========================================")
                 log("VoWiFi 前台服务启动 (SIM$simSlot)")
                 log("========================================")
 
-                usim = OmapiUsimClient(applicationContext)
+                usim = usimClientFactory.create()
                 synchronized(sessionLock) {
                     if (!isCurrent(gen)) return@Thread
                     pendingUsim = usim
@@ -463,7 +454,7 @@ class VoWiFiForegroundService : Service() {
                     return@Thread
                 }
                 canRetry = isReconnect
-                val epdgRes = IkeV2EpdgClient().connectAndAcquireImsConfig(
+                val epdgRes = ikeClientFactory.create().connectAndAcquireImsConfig(
                     usimClient = usim,
                     profile = profile,
                     epdgHostOverride = cfg.epdgOverride,
@@ -512,8 +503,12 @@ class VoWiFiForegroundService : Service() {
                     onSmsReceived = { mtSms -> if (isCurrent(gen)) handleIncomingMtSms(mtSms) },
                     onRpDeliveryReport = { rpMr, ok, _ ->
                         if (isCurrent(gen)) {
-                            repo.updateDeliveryByRpMr(rpMr, ok)
-                            notifySmsChanged()
+                            serviceScope.launch {
+                                try {
+                                    smsRepo.updateDeliveryByRpMr(rpMr, ok)
+                                } catch (_: Throwable) {
+                                }
+                            }
                         }
                     },
                     callListener = object : ImsSipClient.CallEventListener {
@@ -530,7 +525,7 @@ class VoWiFiForegroundService : Service() {
                                 stopAllTones()
                                 cancelIncomingCallNotification()
                                 upgradeForegroundForCall(inCall = false)
-                                for (listener in listeners) listener.onCallEnded(reason)
+                                stateHolder.emitCallEnded(reason)
                             }
                         }
 
@@ -563,7 +558,9 @@ class VoWiFiForegroundService : Service() {
                     activeSip = sip
                     clearPendingResources()
                     published = true
-                    currentLearnedSmsc = sip.learnedSmsc?.takeIf { it.isNotBlank() } ?: profile.smscNumber
+                    stateHolder.updateLearnedSmsc(
+                        sip.learnedSmsc?.takeIf { it.isNotBlank() } ?: profile.smscNumber
+                    )
                     reconnectAttempt = 0
                     updateState(ConnState.ONLINE, "IMS 已在线 ($phoneLabel)", phoneLabel)
                     notifManager.notify(NOTIF_ID_FG, buildStatusNotification("在线 · $phoneLabel"))
@@ -587,7 +584,7 @@ class VoWiFiForegroundService : Service() {
 
     private fun handleIncomingMtSms(mtSms: Sms3gppCodec.DecodedRpMessage.MtSms) {
         if (mtSms.smsc.isNotBlank()) {
-            currentLearnedSmsc = mtSms.smsc
+            stateHolder.updateLearnedSmsc(mtSms.smsc)
         }
         val concat = mtSms.concat
         if (concat == null || concat.totalParts <= 1) {
@@ -603,7 +600,7 @@ class VoWiFiForegroundService : Service() {
                 MultipartBuffer(mtSms.sender, concat.totalParts)
             }
             buf.parts[concat.partSeq] = mtSms.text
-            appendGlobalLog("🧩 收到长短信分片 [${concat.partSeq}/${concat.totalParts}] (ref=${concat.refNum}, from=${mtSms.sender})")
+            stateHolder.appendLog("🧩 收到长短信分片 [${concat.partSeq}/${concat.totalParts}] (ref=${concat.refNum}, from=${mtSms.sender})")
 
             if (buf.parts.size >= buf.totalParts) {
                 buf.flushFuture?.cancel(false)
@@ -621,7 +618,7 @@ class VoWiFiForegroundService : Service() {
                         }
                     }
                     partial?.let {
-                        appendGlobalLog("⚠️ 长短信分片超时未收齐，已兜底入库现有分片 (from=${mtSms.sender})")
+                        stateHolder.appendLog("⚠️ 长短信分片超时未收齐，已兜底入库现有分片 (from=${mtSms.sender})")
                         commitIncomingSms(mtSms.sender, it)
                     }
                 }, 15, TimeUnit.SECONDS)
@@ -629,21 +626,23 @@ class VoWiFiForegroundService : Service() {
         }
 
         completedText?.let { fullText ->
-            appendGlobalLog("✅ 长短信拼接完成 (${concat.totalParts} 片, 共 ${fullText.length} 字)")
+            stateHolder.appendLog("✅ 长短信拼接完成 (${concat.totalParts} 片, 共 ${fullText.length} 字)")
             commitIncomingSms(mtSms.sender, fullText)
         }
     }
 
     private fun commitIncomingSms(rawSender: String, body: String) {
-        val wl = acquireShortWakeLock("VoWiFiIncomingSms", 5_000L)
-        try {
-            val sender = SmsRepository.normalizePeer(rawSender)
-            repo.insertIncoming(sender, body)
-            notifySmsChanged()
-            postIncomingSmsNotification(sender, body)
-            refreshForegroundNotification()
-        } finally {
-            releaseWakeLock(wl)
+        serviceScope.launch {
+            val wl = acquireShortWakeLock("VoWiFiIncomingSms", 5_000L)
+            try {
+                val sender = PeerNormalizer.normalize(rawSender)
+                smsRepo.insertIncoming(sender, body)
+                postIncomingSmsNotification(sender, body)
+            } catch (e: Throwable) {
+                stateHolder.appendLog("❌ 新短信入库失败: ${e.message}")
+            } finally {
+                releaseWakeLock(wl)
+            }
         }
     }
 
@@ -724,7 +723,7 @@ class VoWiFiForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val unread = repo.getTotalUnreadCount()
+        val unread = cachedUnreadCount
         val detail = if (unread > 0) "$statusText · $unread 条未读短信" else statusText
 
         return Notification.Builder(this, CHANNEL_STATUS)
@@ -748,7 +747,7 @@ class VoWiFiForegroundService : Service() {
     private var trackedCallCreatedAtMs: Long = 0L
 
     private fun handleCallStateChanged(info: ImsSipClient.ActiveCallInfo?) {
-        currentCall = info
+        stateHolder.updateActiveCall(info, isMuted = isMuted(), isSpeakerOn = isSpeakerOn())
         if (info?.state != ImsSipClient.CallState.INCOMING_RINGING) clearAnswerToken()
         if (info != null && info.state != ImsSipClient.CallState.IDLE) {
             synchronized(callTrackLock) {
@@ -778,7 +777,6 @@ class VoWiFiForegroundService : Service() {
             }
             else -> {}
         }
-        for (l in listeners) l.onCallStateChanged(info)
     }
 
     private fun startIncomingRingtone() {
@@ -828,10 +826,11 @@ class VoWiFiForegroundService : Service() {
         notifManager.cancel(NOTIF_ID_INCOMING_CALL)
     }
 
-    fun consumeIncomingAnswerToken(callId: String, token: String?): Boolean = synchronized(sessionLock) {
+    override fun consumeIncomingAnswerToken(callId: String, token: String?): Boolean = synchronized(sessionLock) {
         val call = currentCall ?: return false
         if (token == null || activeAnswerTokenCallId != callId || activeAnswerToken != token ||
-            call.callId != callId || call.state != ImsSipClient.CallState.INCOMING_RINGING) return false
+            call.callId != callId || call.state != ImsSipClient.CallState.INCOMING_RINGING
+        ) return false
         clearAnswerToken()
         true
     }
@@ -890,7 +889,7 @@ class VoWiFiForegroundService : Service() {
     private fun upgradeForegroundForCall(inCall: Boolean): Boolean {
         if (currentState == ConnState.OFFLINE) return false
         if (inCall && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            appendGlobalLog("缺少 RECORD_AUDIO 权限，无法启动通话")
+            stateHolder.appendLog("缺少 RECORD_AUDIO 权限，无法启动通话")
             return false
         }
         val notif = buildStatusNotification(currentStatusText)
@@ -904,7 +903,7 @@ class VoWiFiForegroundService : Service() {
                 startForeground(NOTIF_ID_FG, notif, fgType)
                 return true
             } catch (error: Exception) {
-                appendGlobalLog("前台服务类型切换失败 (inCall=$inCall): ${error.javaClass.name}: ${error.message}")
+                stateHolder.appendLog("前台服务类型切换失败 (inCall=$inCall): ${error.javaClass.name}: ${error.message}")
                 if (inCall) return false
             }
         }
@@ -951,7 +950,7 @@ class VoWiFiForegroundService : Service() {
             val status = "连接断开，${delaySec}s 后重连 (#$reconnectAttempt)"
             detachResources()
             updateState(ConnState.CONNECTING, status, "")
-            appendGlobalLog("$reason · $status")
+            stateHolder.appendLog("$reason · $status")
             mainHandler.post {
                 synchronized(sessionLock) {
                     if (isCurrent(nextGen) && currentState == ConnState.CONNECTING) {
@@ -1016,10 +1015,8 @@ class VoWiFiForegroundService : Service() {
         activeSip = null
         activeTunnel = null
         activeUsim = null
-        currentLearnedSmsc = null
-        val hadCall = currentCall != null
-        currentCall = null
-        if (hadCall) for (listener in listeners) listener.onCallStateChanged(null)
+        stateHolder.updateLearnedSmsc(null)
+        stateHolder.updateActiveCall(null, isMuted = false, isSpeakerOn = false)
         if (connecting != null || sip != null || tunnel != null || usim != null) {
             lastCleanup = Thread({
                 if (connectingUsim != null) connecting?.interrupt()
@@ -1046,10 +1043,7 @@ class VoWiFiForegroundService : Service() {
     }
 
     private fun updateState(state: ConnState, statusText: String, phoneLabel: String) {
-        currentState = state
-        currentStatusText = statusText
-        currentPhoneLabel = phoneLabel
-        for (l in listeners) l.onStateChanged(state, statusText, phoneLabel)
+        stateHolder.updateConnection(state, statusText, phoneLabel)
     }
 
     private fun recordEndedCall(reason: String) {
@@ -1078,26 +1072,22 @@ class VoWiFiForegroundService : Service() {
                 else CallLogRepository.STATUS_FAILED
             }
         }
-        try {
-            callLogRepo.insertCallLog(
-                rawPeer = snap.peerDisplay,
-                isOutgoing = snap.isOutgoing,
-                status = status,
-                durationSec = durationSec,
-                reason = reason,
-                timestampMs = if (createdAt > 0L) createdAt else endMs
-            )
-            notifyCallLogsChanged()
-        } catch (_: Throwable) {
+        val ts = if (createdAt > 0L) createdAt else endMs
+        serviceScope.launch {
+            withContext(NonCancellable) {
+                try {
+                    callLogRepo.insertCallLog(
+                        rawPeer = snap.peerDisplay,
+                        isOutgoing = snap.isOutgoing,
+                        status = status,
+                        durationSec = durationSec,
+                        reason = reason,
+                        timestampMs = ts
+                    )
+                } catch (_: Throwable) {
+                }
+            }
         }
-    }
-
-    private fun notifySmsChanged() {
-        for (l in listeners) l.onSmsDataChanged()
-    }
-
-    private fun notifyCallLogsChanged() {
-        for (l in listeners) l.onCallLogsChanged()
     }
 
     private fun acquireShortWakeLock(tag: String, timeoutMs: Long): PowerManager.WakeLock? {

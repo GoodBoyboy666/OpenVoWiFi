@@ -1,13 +1,16 @@
 package com.furwolf.openvowifi.data
 
-import android.content.ContentValues
-import android.content.Context
-import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteOpenHelper
-import androidx.core.database.sqlite.transaction
 import com.furwolf.openvowifi.data.backup.BackupCallLogRecord
 import com.furwolf.openvowifi.data.backup.BackupImportMode
 import com.furwolf.openvowifi.data.backup.ImportTableStats
+import com.furwolf.openvowifi.data.local.DatabaseTransactionRunner
+import com.furwolf.openvowifi.data.local.dao.CallLogDao
+import com.furwolf.openvowifi.data.local.entity.CallLogDbEntity
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import javax.inject.Inject
+import javax.inject.Provider
+import javax.inject.Singleton
 
 data class CallLogEntity(
     val id: Long,
@@ -19,20 +22,8 @@ data class CallLogEntity(
     val timestampMs: Long
 )
 
-/**
- * 原生 SQLite 本地通话记录仓库（独立于短信仓库，零第三方依赖）
- */
-class CallLogRepository(context: Context) : SQLiteOpenHelper(
-    context.applicationContext,
-    DB_NAME,
-    null,
-    DB_VERSION
-) {
+interface CallLogRepository {
     companion object {
-        private const val DB_NAME = "vowifi_calls.db"
-        private const val DB_VERSION = 1
-        private const val TABLE_CALL_LOGS = "call_logs"
-
         const val STATUS_CONNECTED = "CONNECTED"
         const val STATUS_MISSED = "MISSED"
         const val STATUS_REJECTED = "REJECTED"
@@ -40,108 +31,69 @@ class CallLogRepository(context: Context) : SQLiteOpenHelper(
         const val STATUS_FAILED = "FAILED"
     }
 
-    override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS $TABLE_CALL_LOGS (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                peer TEXT NOT NULL,
-                is_outgoing INTEGER NOT NULL,
-                status TEXT NOT NULL,
-                duration_sec INTEGER NOT NULL DEFAULT 0,
-                reason TEXT NOT NULL DEFAULT '',
-                timestamp_ms INTEGER NOT NULL
-            )
-            """.trimIndent()
-        )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_call_logs_time ON $TABLE_CALL_LOGS(timestamp_ms DESC)")
-    }
-
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // v1
-    }
-
-    @Synchronized
-    fun insertCallLog(
+    fun observeCallLogs(limit: Int = 200): Flow<List<CallLogEntity>>
+    suspend fun insertCallLog(
         rawPeer: String,
         isOutgoing: Boolean,
         status: String,
         durationSec: Int,
         reason: String,
         timestampMs: Long = System.currentTimeMillis()
+    ): Long
+
+    suspend fun deleteCallLog(id: Long)
+    suspend fun clearCallLogs()
+    suspend fun getAllCallLogs(): List<CallLogEntity>
+    suspend fun importCallLogs(logs: List<BackupCallLogRecord>, mode: BackupImportMode): ImportTableStats
+}
+
+@Singleton
+class RoomCallLogRepository @Inject constructor(
+    private val callLogDaoProvider: Provider<CallLogDao>,
+    private val transactionRunner: DatabaseTransactionRunner
+) : CallLogRepository {
+
+    private val callLogDao: CallLogDao get() = callLogDaoProvider.get()
+
+    override fun observeCallLogs(limit: Int): Flow<List<CallLogEntity>> =
+        callLogDao.observeCallLogs(limit).map { rows -> rows.map { it.toDomain() } }
+
+    override suspend fun insertCallLog(
+        rawPeer: String,
+        isOutgoing: Boolean,
+        status: String,
+        durationSec: Int,
+        reason: String,
+        timestampMs: Long
     ): Long {
-        val peer = SmsRepository.normalizePeer(rawPeer)
-        val cv = ContentValues().apply {
-            put("peer", peer)
-            put("is_outgoing", if (isOutgoing) 1 else 0)
-            put("status", status)
-            put("duration_sec", durationSec.coerceAtLeast(0))
-            put("reason", reason)
-            put("timestamp_ms", timestampMs)
-        }
-        return writableDatabase.insert(TABLE_CALL_LOGS, null, cv)
+        val peer = PeerNormalizer.normalize(rawPeer)
+        return callLogDao.insert(
+            CallLogDbEntity(
+                peer = peer,
+                isOutgoing = isOutgoing,
+                status = status,
+                durationSec = durationSec.coerceAtLeast(0),
+                reason = reason,
+                timestampMs = timestampMs
+            )
+        )
     }
 
-    @Synchronized
-    fun getCallLogs(limit: Int = 200): List<CallLogEntity> {
-        val list = mutableListOf<CallLogEntity>()
-        readableDatabase.rawQuery(
-            "SELECT id, peer, is_outgoing, status, duration_sec, reason, timestamp_ms FROM $TABLE_CALL_LOGS ORDER BY timestamp_ms DESC, id DESC LIMIT ?",
-            arrayOf(limit.toString())
-        ).use { c ->
-            while (c.moveToNext()) {
-                list.add(
-                    CallLogEntity(
-                        id = c.getLong(0),
-                        peer = c.getString(1),
-                        isOutgoing = c.getInt(2) == 1,
-                        status = c.getString(3),
-                        durationSec = c.getInt(4),
-                        reason = c.getString(5),
-                        timestampMs = c.getLong(6)
-                    )
-                )
-            }
-        }
-        return list
+    override suspend fun deleteCallLog(id: Long) {
+        callLogDao.deleteById(id)
     }
 
-    @Synchronized
-    fun deleteCallLog(id: Long) {
-        writableDatabase.delete(TABLE_CALL_LOGS, "id = ?", arrayOf(id.toString()))
+    override suspend fun clearCallLogs() {
+        callLogDao.deleteAll()
     }
 
-    @Synchronized
-    fun clearCallLogs() {
-        writableDatabase.delete(TABLE_CALL_LOGS, null, null)
-    }
+    override suspend fun getAllCallLogs(): List<CallLogEntity> =
+        callLogDao.getAllOrderedAsc().map { it.toDomain() }
 
-    @Synchronized
-    fun getAllCallLogs(): List<CallLogEntity> {
-        val list = mutableListOf<CallLogEntity>()
-        readableDatabase.rawQuery(
-            "SELECT id, peer, is_outgoing, status, duration_sec, reason, timestamp_ms FROM $TABLE_CALL_LOGS ORDER BY timestamp_ms ASC, id ASC",
-            null
-        ).use { c ->
-            while (c.moveToNext()) {
-                list.add(
-                    CallLogEntity(
-                        id = c.getLong(0),
-                        peer = c.getString(1),
-                        isOutgoing = c.getInt(2) == 1,
-                        status = c.getString(3),
-                        durationSec = c.getInt(4),
-                        reason = c.getString(5),
-                        timestampMs = c.getLong(6)
-                    )
-                )
-            }
-        }
-        return list
-    }
-
-    @Synchronized
-    fun importCallLogs(logs: List<BackupCallLogRecord>, mode: BackupImportMode): ImportTableStats {
+    override suspend fun importCallLogs(
+        logs: List<BackupCallLogRecord>,
+        mode: BackupImportMode
+    ): ImportTableStats {
         data class CallDedupKey(
             val peer: String,
             val isOutgoing: Boolean,
@@ -151,48 +103,42 @@ class CallLogRepository(context: Context) : SQLiteOpenHelper(
         )
 
         val validStatuses = setOf(
-            STATUS_CONNECTED,
-            STATUS_MISSED,
-            STATUS_REJECTED,
-            STATUS_CANCELLED,
-            STATUS_FAILED
+            CallLogRepository.STATUS_CONNECTED,
+            CallLogRepository.STATUS_MISSED,
+            CallLogRepository.STATUS_REJECTED,
+            CallLogRepository.STATUS_CANCELLED,
+            CallLogRepository.STATUS_FAILED
         )
         val sorted = logs.sortedBy { it.timestampMs }
-        val db = writableDatabase
-        var inserted = 0
-        var skipped = 0
 
-        db.transaction {
+        return transactionRunner.runInTransaction {
             val existingKeys = HashSet<CallDedupKey>()
             if (mode == BackupImportMode.OVERWRITE) {
-                delete(TABLE_CALL_LOGS, null, null)
+                callLogDao.deleteAll()
             } else {
-                rawQuery(
-                    "SELECT peer, is_outgoing, status, duration_sec, timestamp_ms FROM $TABLE_CALL_LOGS",
-                    null
-                ).use { c ->
-                    while (c.moveToNext()) {
-                        existingKeys.add(
-                            CallDedupKey(
-                                peer = c.getString(0),
-                                isOutgoing = c.getInt(1) == 1,
-                                status = c.getString(2),
-                                durationSec = c.getInt(3),
-                                timestampMs = c.getLong(4)
-                            )
+                callLogDao.getAllDedupKeys().forEach { row ->
+                    existingKeys.add(
+                        CallDedupKey(
+                            peer = row.peer,
+                            isOutgoing = row.isOutgoing,
+                            status = row.status,
+                            durationSec = row.durationSec,
+                            timestampMs = row.timestampMs
                         )
-                    }
+                    )
                 }
             }
 
+            val toInsert = ArrayList<CallLogDbEntity>(sorted.size)
+            var skipped = 0
             for (log in sorted) {
-                val peer = SmsRepository.normalizePeer(log.peer)
+                val peer = PeerNormalizer.normalize(log.peer)
                 val safeStatus = if (log.status in validStatuses) {
                     log.status
                 } else if (log.isOutgoing) {
-                    STATUS_FAILED
+                    CallLogRepository.STATUS_FAILED
                 } else {
-                    STATUS_MISSED
+                    CallLogRepository.STATUS_MISSED
                 }
                 val safeDuration = log.durationSec.coerceAtLeast(0)
                 val key = CallDedupKey(
@@ -206,18 +152,21 @@ class CallLogRepository(context: Context) : SQLiteOpenHelper(
                     skipped++
                     continue
                 }
-                val cv = ContentValues().apply {
-                    put("peer", peer)
-                    put("is_outgoing", if (log.isOutgoing) 1 else 0)
-                    put("status", safeStatus)
-                    put("duration_sec", safeDuration)
-                    put("reason", log.reason)
-                    put("timestamp_ms", log.timestampMs)
-                }
-                insert(TABLE_CALL_LOGS, null, cv)
-                inserted++
+                toInsert.add(
+                    CallLogDbEntity(
+                        peer = peer,
+                        isOutgoing = log.isOutgoing,
+                        status = safeStatus,
+                        durationSec = safeDuration,
+                        reason = log.reason,
+                        timestampMs = log.timestampMs
+                    )
+                )
             }
+            if (toInsert.isNotEmpty()) {
+                callLogDao.insertAll(toInsert)
+            }
+            ImportTableStats(inserted = toInsert.size, skipped = skipped)
         }
-        return ImportTableStats(inserted = inserted, skipped = skipped)
     }
 }

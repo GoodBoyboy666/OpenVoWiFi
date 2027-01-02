@@ -13,12 +13,18 @@ import android.se.omapi.Session
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import android.util.Base64
+import dagger.hilt.android.qualifiers.ApplicationContext
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
 
-class SimProbeEngine(private val context: Context) {
+@Singleton
+class SimProbeEngine @Inject constructor(
+    @ApplicationContext private val context: Context
+) {
 
     private data class TelephonyTarget(val label: String, val tm: TelephonyManager)
     private data class AppAuthTarget(val appName: String, val appType: Int)
