@@ -259,8 +259,16 @@ class MainViewModelTest {
         assertEquals(0, smsRepo.observeConversationsCalls)
         assertEquals(0, diagnostics.readProfileCalls)
 
-        // 用户点击升级按钮
+        // 用户点击升级按钮：先进入 Completed 确认页，仍未触发 Room 订阅
         vm.onStartDatabaseMigration()
+        advanceUntilIdle()
+
+        assertEquals(DatabaseMigrationState.Completed(smsCount = 1, callLogCount = 0), vm.migrationState.value)
+        assertEquals(0, smsRepo.observeConversationsCalls)
+        assertEquals(0, diagnostics.readProfileCalls)
+
+        // 用户点击「进入应用」确认后，切至 Ready 并开始订阅与读卡
+        vm.onCompleteDatabaseMigration()
         advanceUntilIdle()
 
         assertEquals(DatabaseMigrationState.Ready, vm.migrationState.value)

@@ -29,6 +29,11 @@ sealed interface DatabaseMigrationState {
         val stepText: String
     ) : DatabaseMigrationState
 
+    data class Completed(
+        val smsCount: Int,
+        val callLogCount: Int
+    ) : DatabaseMigrationState
+
     data class Failed(
         val smsCount: Int,
         val callLogCount: Int,
@@ -154,7 +159,9 @@ class DatabaseMigrationCoordinator @Inject constructor(
     }
 
     suspend fun runMigration() = mutex.withLock {
-        if (_state.value is DatabaseMigrationState.Ready) return@withLock
+        if (_state.value is DatabaseMigrationState.Ready ||
+            _state.value is DatabaseMigrationState.Completed
+        ) return@withLock
         withContext(ioDispatcher) {
             if (stateStore.isMigrated()) {
                 _state.value = DatabaseMigrationState.Ready
@@ -182,7 +189,10 @@ class DatabaseMigrationCoordinator @Inject constructor(
                 _state.value = DatabaseMigrationState.Migrating("正在校验并收尾...")
                 stateStore.markMigrated()
                 legacySource.deleteLegacyDatabases()
-                _state.value = DatabaseMigrationState.Ready
+                _state.value = DatabaseMigrationState.Completed(
+                    smsCount = legacySms.size,
+                    callLogCount = legacyCalls.size
+                )
             } catch (error: Throwable) {
                 val counts = lastKnownCounts
                 _state.value = DatabaseMigrationState.Failed(
@@ -191,6 +201,12 @@ class DatabaseMigrationCoordinator @Inject constructor(
                     errorMessage = "数据库升级失败（旧数据已完整保留）：${error.message ?: error.javaClass.simpleName}"
                 )
             }
+        }
+    }
+
+    fun acknowledgeCompleted() {
+        if (_state.value is DatabaseMigrationState.Completed) {
+            _state.value = DatabaseMigrationState.Ready
         }
     }
 }

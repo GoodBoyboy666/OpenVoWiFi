@@ -153,13 +153,16 @@ class DatabaseMigrationCoordinatorTest {
         assertEquals(0, legacy.deletedCount)
         assertTrue(legacy.legacyExists)
 
-        // 重试迁移成功：数据写入校验通过后才写标记并清理旧库
+        // 重试迁移成功：数据写入校验通过后先进入 Completed 确认态，再由用户确认进入 Ready
         coordinator.runMigration()
-        assertEquals(DatabaseMigrationState.Ready, coordinator.state.value)
+        assertEquals(DatabaseMigrationState.Completed(smsCount = 1, callLogCount = 1), coordinator.state.value)
         assertTrue(stateStore.isMigrated())
         assertEquals(1, legacy.deletedCount)
         assertEquals(sampleSms, target.writtenSms)
         assertEquals(sampleCalls, target.writtenCalls)
         assertFalse(coordinator.isMigrationPending())
+
+        coordinator.acknowledgeCompleted()
+        assertEquals(DatabaseMigrationState.Ready, coordinator.state.value)
     }
 }

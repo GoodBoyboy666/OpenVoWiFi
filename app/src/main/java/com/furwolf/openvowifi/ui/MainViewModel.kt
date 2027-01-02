@@ -282,6 +282,10 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun onCompleteDatabaseMigration() {
+        migrationCoordinator.acknowledgeCompleted()
+    }
+
     // =========================================================================
     // 权限与外部 Intent 桥接
     // =========================================================================

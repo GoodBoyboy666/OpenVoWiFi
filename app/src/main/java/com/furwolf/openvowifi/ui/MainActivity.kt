@@ -16,12 +16,17 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
@@ -109,43 +114,58 @@ class MainActivity : ComponentActivity() {
                 val migrationState by viewModel.migrationState.collectAsStateWithLifecycle()
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
-                when (migrationState) {
-                    DatabaseMigrationState.Checking -> {
-                        Surface(
-                            color = MaterialTheme.colorScheme.background,
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                CircularProgressIndicator()
-                            }
-                        }
-                    }
+                val screenStage = when (migrationState) {
+                    DatabaseMigrationState.Checking -> 0
+                    DatabaseMigrationState.Ready -> 2
+                    else -> 1
+                }
+                var lastUpgradeState by remember { mutableStateOf(migrationState) }
+                if (screenStage == 1) {
+                    lastUpgradeState = migrationState
+                }
 
-                    is DatabaseMigrationState.Required,
-                    is DatabaseMigrationState.Migrating,
-                    is DatabaseMigrationState.Failed -> {
-                        DatabaseUpgradeScreen(
-                            state = migrationState,
-                            onStartUpgrade = viewModel::onStartDatabaseMigration
-                        )
-                    }
-
-                    DatabaseMigrationState.Ready -> {
-                        val hasVisibleCall = uiState.activeCall != null &&
-                            uiState.activeCall?.state != ImsSipClient.CallState.IDLE &&
-                            !uiState.callMinimized
-
-                        BackHandler(
-                            enabled = hasVisibleCall || (uiState.currentTab == 0 && uiState.activeChatPeer != null)
-                        ) {
-                            if (hasVisibleCall) {
-                                viewModel.onMinimizeCall(true)
-                            } else {
-                                viewModel.onCloseChat()
+                Crossfade(
+                    targetState = screenStage,
+                    animationSpec = tween(durationMillis = 220),
+                    label = "migrationGateTransition"
+                ) { stage ->
+                    when (stage) {
+                        0 -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.background,
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator()
+                                }
                             }
                         }
 
-                        OpenVoWiFiApp(state = uiState, actions = viewModel)
+                        1 -> {
+                            DatabaseUpgradeScreen(
+                                state = lastUpgradeState,
+                                onStartUpgrade = viewModel::onStartDatabaseMigration,
+                                onFinishUpgrade = viewModel::onCompleteDatabaseMigration
+                            )
+                        }
+
+                        else -> {
+                            val hasVisibleCall = uiState.activeCall != null &&
+                                uiState.activeCall?.state != ImsSipClient.CallState.IDLE &&
+                                !uiState.callMinimized
+
+                            BackHandler(
+                                enabled = hasVisibleCall || (uiState.currentTab == 0 && uiState.activeChatPeer != null)
+                            ) {
+                                if (hasVisibleCall) {
+                                    viewModel.onMinimizeCall(true)
+                                } else {
+                                    viewModel.onCloseChat()
+                                }
+                            }
+
+                            OpenVoWiFiApp(state = uiState, actions = viewModel)
+                        }
                     }
                 }
             }
